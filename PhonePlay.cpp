@@ -6,12 +6,13 @@
 // Reaching the page is trivial: scan the QR code in the plugin UI
 // (zero typing), or type http://phoneplay.local (mDNS), or use the
 // raw IP URL shown under the QR code.
-// Play: start the Studio One transport (spacebar, see below), mute the
-// plugin output (PC speakers go silent) and stream the stereo mix to
-// the phone as plain MP3 over HTTP (/stream.mp3). The phone plays it
-// with a normal <audio> element — no WebSocket, no PCM queue, no
-// AudioWorklet. Stop: stop streaming, unmute the plugin output and
-// stop the transport (spacebar again).
+// Play: start serving the MP3 stream and mute the plugin output (PC
+// speakers go silent). The stereo mix goes to the phone as plain MP3
+// over HTTP (/stream.mp3). The phone plays it with a normal <audio>
+// element — no WebSocket, no PCM queue, no AudioWorklet. Stop: stop
+// the stream and unmute the plugin output (audio returns to the PC).
+// The phone only listens: it never starts or stops Studio One.
+// Press play in Studio One to hear the mix on the phone.
 // The MP3 encoder is Shine 3.1.1 (fixed-point, vendored in shine/),
 // running at 44.1 or 48 kHz, 128 kbps stereo. The host may run at
 // 44.1/48/88.2/96/176.4/192 kHz (or 32 kHz): integer decimation by
@@ -19,14 +20,9 @@
 // linear resample to 44.1 kHz.
 // Limits (by design): same Wi-Fi network only; the stream takes a
 // few seconds to start on the phone (buffering — fine for listening
-// to a mix, not for live playing or recording); the spacebar trick
-// needs Studio One as the foreground window.
-// VST3 has no host transport API, so transport control simulates the
-// spacebar keypress on Windows (SendInput VK_SPACE) after bringing the
-// Studio One window to the foreground. The plugin only sends the
-// spacebar when the cached host transport state says it is needed
-// (Play while stopped, Stop while playing), so it does not toggle the
-// transport the wrong way when Studio One already plays.
+// to a mix, not for live playing or recording). The plugin only
+// switches the stream and the PC mute — Studio One itself is
+// started and stopped by hand.
 // Winsock first: windows.h pulls in the old winsock.h (v1) unless
 // winsock2.h is already included, and ws2tcpip.h needs the winsock2
 // types (ip_mreq, inet_ntop, IP_MSFILTER). JUCE also includes
@@ -387,6 +383,7 @@ namespace
              background: #ff7a1a; color: #fff; font-size: 34px; font-weight: bold; }
   #playBtn.stop { background: #c0392b; }
   #stream { font-size: 14px; color: #777; margin-top: 24px; }
+  #hint { font-size: 15px; color: #aaa; margin-top: 18px; }
 </style>
 </head>
 <body>
@@ -394,6 +391,7 @@ namespace
 <div id="version">v3</div>
 <div id="status">Connecting...</div>
 <button id="playBtn">Play</button>
+<div id="hint">Press play in Studio One to hear the mix here.</div>
 <div id="stream"></div>
 <audio id="player" preload="none"></audio>
 <script>
@@ -430,7 +428,7 @@ function cmd (path) {
 btn.onclick = function () {
   if (!playing) {
     // Start the audio element inside the tap (iOS needs the gesture),
-    // then tell the plugin to start the transport and the stream.
+    // then tell the plugin to start the stream.
     player.src = '/stream.mp3';
     player.volume = 0;
     var p = player.play();
@@ -464,10 +462,7 @@ function poll () {
     .then(function (m) {
       if (m.playing !== playing) setPlaying(m.playing);
       streamEl.textContent = 'MP3 ' + (m.encoderRate || 44100) + ' Hz stereo';
-      var s = m.playing ? 'Streaming - transport ' + m.transport
-                        : 'Stopped - transport ' + m.transport;
-      if (m.note) s += ' - ' + m.note;
-      setStatus(s);
+      setStatus(m.playing ? 'Streaming' : 'Stopped');
     })
     .catch(function () { setStatus('No connection to the plugin'); });
 }
@@ -478,9 +473,6 @@ poll();
 </html>
 )HTML";
 }
-
-//==============================================================================
-// __TRANSPORT_NAMESPACE__
 
 //==============================================================================
 class PhonePlayProcessor : public juce::AudioProcessor
@@ -546,17 +538,6 @@ public:
     {
         juce::ScopedNoDenormals noDenormals;
 
-        // Cache the host transport state from the playhead, so the
-        // spacebar only fires when it is actually needed.
-        if (auto* ph = getPlayHead())
-        {
-            if (auto pos = ph->getPosition())
-            {
-                hasPlayheadState.store (true);
-                hostPlayingCached.store (pos->getIsPlaying());
-            }
-        }
-
         if (playing.load())
         {
             // Feed the MP3 encoder queue, then mute the output
@@ -572,7 +553,7 @@ public:
 
     //--- PhonePlay ------------------------------------------------------------
     // Thread-safe: the editor button and the phone commands both call
-    // this. Flips the playing state and drives the Studio One transport.
+    // this. Flips the playing state: stream on/off plus PC mute.
     // The FIFO/feed reset only runs when turning on (no audio thread
     // writes while stopped, so the reset cannot race a write).
     void setPlaying (bool shouldPlay)
@@ -584,7 +565,6 @@ public:
             fifo.reset();
             resetFeedState();
         }
-        triggerTransport (shouldPlay);
     }
 
     bool isPlaying() const { return playing.load(); }
@@ -601,17 +581,8 @@ public:
     bool isMdnsRunning() const; // defined after MdnsThread (incomplete type here)
     std::string getLocalIPString() const { return getLocalIP().toStdString(); }
     int getClientCount() const { return clientCount.load(); }
-    juce::String getTransportNote() const { return transportNote; }
     float getCurrentSampleRate() const { return currentSampleRate; }
     int getEncoderRate() const { return encoderRate; }
-
-    // Transport state as read from the playhead: "playing", "stopped"
-    // or "unknown" (no playhead seen yet).
-    juce::String getTransportState() const
-    {
-        if (! hasPlayheadState.load()) return "unknown";
-        return hostPlayingCached.load() ? "playing" : "stopped";
-    }
 
     // Status for the phone page (/status) and the editor.
     juce::String statusJson() const
@@ -620,12 +591,9 @@ public:
         s += isPlaying() ? "true" : "false";
         s += ",\"clients\":" + juce::String (clientCount.load());
         s += ",\"serverPort\":" + juce::String (serverPort.load());
-        s += ",\"transport\":\"" + getTransportState() + "\"";
         s += ",\"sampleRate\":" + juce::String ((int) currentSampleRate);
         s += ",\"encoderRate\":" + juce::String (encoderRate);
-        s += ",\"note\":\"";
-        s += transportNote.replace ("\"", "'").replace ("\\", "/").replace ("\n", " ");
-        s += "\"}";
+        s += "}";
         return s;
     }
 
@@ -644,13 +612,10 @@ private:
     static constexpr int kMp3ChunkSamples = kMp3FrameSamples * 2; // interleaved int16
 
     std::atomic<bool> playing { false };
-    std::atomic<bool> hasPlayheadState { false };
-    std::atomic<bool> hostPlayingCached { false };
     std::atomic<int> serverPort { -1 };
     std::atomic<int> clientCount { 0 };
     juce::String localIP;
     mutable juce::CriticalSection ipLock;
-    juce::String transportNote;
     float currentSampleRate = 44100.0f;
 
     // Encoder feed: the host rate is converted to the encoder rate
@@ -750,22 +715,6 @@ private:
                 }
             }
         }
-    }
-
-    void triggerTransport (bool wantPlaying)
-    {
-    #ifdef _WIN32
-        // Only send the spacebar when the cached host state says it is
-        // needed. If no playhead was ever seen, send it blindly.
-        if (hasPlayheadState.load() && hostPlayingCached.load() == wantPlaying)
-            return;
-        if (sendSpacebarToStudioOne())
-            transportNote.clear();
-        else
-            transportNote = "Studio One window not found - press play in Studio One";
-    #else
-        (void) wantPlaying;
-    #endif
     }
 
     // Called from a client connection thread. setPlaying is thread-safe,
@@ -1347,18 +1296,12 @@ public:
         mdnsLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible (mdnsLabel);
 
-        // Status display: server state (port, phones connected),
-        // stream state (MP3 on/off), transport state as read from the
-        // playhead, and the last failure note.
+        // Status display: server state (port, phones connected)
+        // and stream state (MP3 on/off).
         statusLabel.setJustificationType (juce::Justification::centred);
         statusLabel.setFont (juce::Font (14.0f));
         statusLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible (statusLabel);
-
-        transportLabel.setJustificationType (juce::Justification::centred);
-        transportLabel.setFont (juce::Font (14.0f));
-        transportLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-        addAndMakeVisible (transportLabel);
 
         noteLabel.setJustificationType (juce::Justification::centred);
         noteLabel.setFont (juce::Font (13.0f));
@@ -1378,8 +1321,7 @@ public:
         urlLabel.setBounds (10, 280, 340, 20);
         mdnsLabel.setBounds (10, 302, 340, 18);
         statusLabel.setBounds (10, 322, 340, 18);
-        transportLabel.setBounds (10, 342, 340, 18);
-        noteLabel.setBounds (10, 362, 340, 18);
+        noteLabel.setBounds (10, 342, 340, 18);
     }
 
 private:
@@ -1390,7 +1332,6 @@ private:
     juce::Label urlLabel;
     juce::Label mdnsLabel;
     juce::Label statusLabel;
-    juce::Label transportLabel;
     juce::Label noteLabel;
     juce::String lastQrUrl;
     int ticksSinceIpRefresh = 0;
@@ -1430,11 +1371,7 @@ private:
             : " - no phone";
         status += playing ? " - MP3 stream on" : " - MP3 stream off";
         statusLabel.setText (status, juce::dontSendNotification);
-        transportLabel.setText ("Transport: " + processor.getTransportState(),
-                               juce::dontSendNotification);
-        juce::String note = processor.getTransportNote();
-        noteLabel.setText (note.isNotEmpty() ? note : "Same Wi-Fi only",
-                          juce::dontSendNotification);
+        noteLabel.setText ("Same Wi-Fi only", juce::dontSendNotification);
     }
 };
 
