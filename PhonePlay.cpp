@@ -1,4 +1,4 @@
-// PhonePlay v1 by j5002 — VST3 effect, Windows 64-bit.
+// PhonePlay v2 by j5002 — VST3 effect, Windows 64-bit.
 // One big Play/Stop button, last on the Studio One master/main bus.
 // The plugin runs a small web server on the local network (port 8080).
 // Open the shown URL on a phone (same Wi-Fi, no app install) and the
@@ -465,6 +465,7 @@ namespace
 <script>
 let ws = null;
 let ctx = null;
+let master = null;
 let sampleRate = 44100;
 let playing = false;
 let queue = [];
@@ -479,6 +480,19 @@ function setPlaying (p) {
   btn.textContent = p ? 'Stop' : 'Play';
   btn.classList.toggle('stop', p);
   if (!p) { queue = []; nextTime = 0; }
+  // Fade the phone audio in and out so the audio session start does
+  // not pop on the phone speaker.
+  if (master && ctx) {
+    const t = ctx.currentTime;
+    master.gain.cancelScheduledValues(t);
+    if (p) {
+      master.gain.setValueAtTime(0, t);
+      master.gain.linearRampToValueAtTime(1, t + 0.1);
+    } else {
+      master.gain.setValueAtTime(master.gain.value, t);
+      master.gain.linearRampToValueAtTime(0, t + 0.05);
+    }
+  }
 }
 
 function schedule () {
@@ -492,7 +506,7 @@ function schedule () {
     for (let i = 0; i < frames; i++) { l[i] = f[i * 2]; r[i] = f[i * 2 + 1]; }
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(ctx.destination);
+    src.connect(master || ctx.destination);
     src.start(nextTime);
     nextTime += frames / sampleRate;
   }
@@ -532,12 +546,21 @@ function connect () {
 }
 
 btn.onclick = function () {
-  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    master = ctx.createGain();
+    master.gain.value = 0;
+    master.connect(ctx.destination);
+  }
   if (ctx.state === 'suspended') ctx.resume();
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ cmd: playing ? 'stop' : 'play' }));
   } else {
     setStatus('Not connected yet - retrying...');
+  }
+  if (playing && master) {
+    master.gain.setValueAtTime(0, ctx.currentTime);
+    master.gain.linearRampToValueAtTime(1, ctx.currentTime + 0.1);
   }
 };
 
@@ -551,11 +574,39 @@ connect();
 //==============================================================================
 // Windows transport control: find the Studio One window and send a
 // spacebar keypress (SendInput VK_SPACE). VST3 has no host transport API.
+//
+// v1 found the window by its title text ("studio one"), which proved
+// fragile: on a real Studio One 8 install the search came up empty,
+// the transport never started, and the phone got silence. v2 finds it
+// by process instead — the plugin runs inside Studio One, so the
+// biggest visible top-level window in our own process IS the main
+// window. Title search stays only as a fallback.
 #ifdef _WIN32
 namespace
 {
     static HWND g_foundStudioOneWindow = nullptr;
+    static LONG g_foundArea = 0;
 
+    // Pass 1: largest visible unowned top-level window in our process.
+    static BOOL CALLBACK findOwnMainWindowProc (HWND hwnd, LPARAM)
+    {
+        if (! IsWindowVisible (hwnd)) return TRUE;
+        if (GetWindow (hwnd, GW_OWNER) != nullptr) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId (hwnd, &pid);
+        if (pid != GetCurrentProcessId()) return TRUE;
+        RECT r {};
+        if (! GetWindowRect (hwnd, &r)) return TRUE;
+        LONG area = (r.right - r.left) * (r.bottom - r.top);
+        if (area > g_foundArea)
+        {
+            g_foundArea = area;
+            g_foundStudioOneWindow = hwnd;
+        }
+        return TRUE;
+    }
+
+    // Pass 2 (fallback): title contains "studio one".
     static BOOL CALLBACK findStudioOneWindowProc (HWND hwnd, LPARAM)
     {
         if (! IsWindowVisible (hwnd)) return TRUE;
@@ -575,6 +626,9 @@ namespace
     static HWND findStudioOneWindow()
     {
         g_foundStudioOneWindow = nullptr;
+        g_foundArea = 0;
+        EnumWindows (findOwnMainWindowProc, 0);
+        if (g_foundStudioOneWindow != nullptr) return g_foundStudioOneWindow;
         EnumWindows (findStudioOneWindowProc, 0);
         return g_foundStudioOneWindow;
     }
@@ -583,7 +637,20 @@ namespace
     {
         HWND hwnd = findStudioOneWindow();
         if (hwnd == nullptr) return false;
+        // The call can come from the phone's network thread, which
+        // Windows blocks from stealing focus. Attach our input to the
+        // foreground thread first, then put the main window in front
+        // and move keyboard focus onto it — otherwise the spacebar
+        // lands in the plugin editor (or its Play button) and the
+        // transport never toggles.
+        HWND fg = GetForegroundWindow();
+        DWORD fgThread = (fg != nullptr) ? GetWindowThreadProcessId (fg, nullptr) : 0;
+        DWORD myThread = GetCurrentThreadId();
+        bool attached = false;
+        if (fgThread != 0 && fgThread != myThread)
+            attached = AttachThreadInput (myThread, fgThread, TRUE) != 0;
         SetForegroundWindow (hwnd);
+        SetFocus (hwnd);
         Sleep (50);
         INPUT input[2] = {};
         input[0].type = INPUT_KEYBOARD;
@@ -591,7 +658,9 @@ namespace
         input[1].type = INPUT_KEYBOARD;
         input[1].ki.wVk = VK_SPACE;
         input[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        return SendInput (2, input, sizeof (INPUT)) == 2;
+        bool ok = SendInput (2, input, sizeof (INPUT)) == 2;
+        if (attached) AttachThreadInput (myThread, fgThread, FALSE);
+        return ok;
     }
 }
 #endif
@@ -604,7 +673,7 @@ public:
     ~PhonePlayProcessor() override;
 
     //--- AudioProcessor -------------------------------------------------------
-    const juce::String getName() const override { return "PhonePlay v1"; }
+    const juce::String getName() const override { return "PhonePlay v2"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -759,7 +828,7 @@ private:
         if (sendSpacebarToStudioOne())
             transportNote.clear();
         else
-            transportNote = "Studio One window not found";
+            transportNote = "Studio One window not found - press play in Studio One";
     #else
         (void) wantPlaying;
     #endif

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PhonePlay VERSION 1.0.0)
+project(PhonePlay VERSION 2.0.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,7 +23,7 @@ juce_add_plugin(PhonePlay
     PLUGIN_MANUFACTURER_CODE j500
     PLUGIN_CODE PhPl
     FORMATS VST3
-    PRODUCT_NAME "PhonePlay v1"
+    PRODUCT_NAME "PhonePlay v2"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE)

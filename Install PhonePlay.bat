@@ -1,11 +1,11 @@
 @echo off
-REM Install PhonePlay.bat — installs "PhonePlay v1.vst3" into the system VST3 folder.
-REM Run from the unzipped phoneplay-v1.zip folder. Requests admin if needed.
-set "SRC=%~dp0PhonePlay v1.vst3"
+REM Install PhonePlay.bat — installs "PhonePlay v2.vst3" into the system VST3 folder.
+REM Run from the unzipped phoneplay-v2.zip folder. Requests admin if needed.
+set "SRC=%~dp0PhonePlay v2.vst3"
 set "DST=C:\Program Files\Common Files\VST3"
 if not exist "%SRC%" (
-    echo ERROR: "PhonePlay v1.vst3" was not found next to this file.
-    echo Unzip phoneplay-v1.zip first, then run this file from that folder.
+    echo ERROR: "PhonePlay v2.vst3" was not found next to this file.
+    echo Unzip phoneplay-v2.zip first, then run this file from that folder.
     pause
     exit /b 1
 )
@@ -19,7 +19,7 @@ for /d %%D in ("%DST%\PhonePlay v*.vst3") do (
     echo Removing old %%~nxD
     rmdir /s /q "%%D"
 )
-echo Copying "PhonePlay v1.vst3" to %DST%
-xcopy /e /i /y "%SRC%" "%DST%\PhonePlay v1.vst3" >nul
+echo Copying "PhonePlay v2.vst3" to %DST%
+xcopy /e /i /y "%SRC%" "%DST%\PhonePlay v2.vst3" >nul
 echo Done. Rescan plugins in Studio One.
 pause
