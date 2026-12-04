@@ -1,4 +1,4 @@
-// PhonePlay v2 by j5002 — VST3 effect, Windows 64-bit.
+// PhonePlay v3 by j5002 — VST3 effect, Windows 64-bit.
 // One big Play/Stop button, last on the Studio One master/main bus.
 // The plugin runs a small web server on the local network (port 8080).
 // Open the shown URL on a phone (same Wi-Fi, no app install) and the
@@ -8,12 +8,19 @@
 // raw IP URL shown under the QR code.
 // Play: start the Studio One transport (spacebar, see below), mute the
 // plugin output (PC speakers go silent) and stream the stereo mix to
-// the phone over WebSocket as 16-bit PCM. Stop: stop streaming, unmute
-// the plugin output and stop the transport (spacebar again).
-// Limits (by design): same Wi-Fi network only; latency is roughly a
-// fraction of a second (fine for listening to a mix, not for live
-// playing or recording); the spacebar trick needs Studio One as the
-// foreground window.
+// the phone as plain MP3 over HTTP (/stream.mp3). The phone plays it
+// with a normal <audio> element — no WebSocket, no PCM queue, no
+// AudioWorklet. Stop: stop streaming, unmute the plugin output and
+// stop the transport (spacebar again).
+// The MP3 encoder is Shine 3.1.1 (fixed-point, vendored in shine/),
+// running at 44.1 or 48 kHz, 128 kbps stereo. The host may run at
+// 44.1/48/88.2/96/176.4/192 kHz (or 32 kHz): integer decimation by
+// averaging covers the common rates, anything else falls back to a
+// linear resample to 44.1 kHz.
+// Limits (by design): same Wi-Fi network only; the stream takes a
+// few seconds to start on the phone (buffering — fine for listening
+// to a mix, not for live playing or recording); the spacebar trick
+// needs Studio One as the foreground window.
 // VST3 has no host transport API, so transport control simulates the
 // spacebar keypress on Windows (SendInput VK_SPACE) after bringing the
 // Studio One window to the foreground. The plugin only sends the
@@ -37,6 +44,11 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "qrcodegen.hpp"
+// Shine 3.1.1 has no extern "C" guards in its headers, so the include
+// must be wrapped (the encoder itself is plain C).
+extern "C" {
+#include "shine/layer3.h"
+}
 
 #ifdef _WIN32
  #include <string>
@@ -52,91 +64,8 @@
 #endif
 
 //==============================================================================
-// Small SHA-1 (JUCE has no SHA-1). Needed for the WebSocket handshake:
-// Sec-WebSocket-Accept = base64 (SHA1 (key + GUID)).
 namespace
 {
-    struct Sha1
-    {
-        uint32_t h[5] = { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
-        uint64_t len = 0;
-        uint8_t block[64] = {};
-        size_t blockLen = 0;
-
-        static uint32_t rol (uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
-
-        void processBlock (const uint8_t* p)
-        {
-            uint32_t w[80];
-            for (int i = 0; i < 16; ++i)
-                w[i] = ((uint32_t) p[i * 4] << 24) | ((uint32_t) p[i * 4 + 1] << 16)
-                     | ((uint32_t) p[i * 4 + 2] << 8) | (uint32_t) p[i * 4 + 3];
-            for (int i = 16; i < 80; ++i)
-                w[i] = rol (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-            uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-            for (int i = 0; i < 80; ++i)
-            {
-                uint32_t f = 0, k = 0;
-                if (i < 20)       { f = (b & c) | ((~b) & d); k = 0x5A827999; }
-                else if (i < 40)  { f = b ^ c ^ d; k = 0x6ED9EBA1; }
-                else if (i < 60)  { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
-                else              { f = b ^ c ^ d; k = 0xCA62C1D6; }
-                uint32_t t = rol (a, 5) + f + e + k + w[i];
-                e = d; d = c; c = rol (b, 30); b = a; a = t;
-            }
-            h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
-        }
-
-        void update (const void* data, size_t size)
-        {
-            const uint8_t* p = (const uint8_t*) data;
-            len += size;
-            while (size > 0)
-            {
-                size_t take = juce::jmin (size, 64 - blockLen);
-                std::memcpy (block + blockLen, p, take);
-                blockLen += take; p += take; size -= take;
-                if (blockLen == 64) { processBlock (block); blockLen = 0; }
-            }
-        }
-
-        // Returns the 20-byte digest.
-        void finish (uint8_t out[20])
-        {
-            uint64_t bits = len * 8;
-            uint8_t pad = 0x80;
-            update (&pad, 1);
-            uint8_t zero = 0;
-            while (blockLen != 56) update (&zero, 1);
-            uint8_t lenBytes[8];
-            for (int i = 0; i < 8; ++i) lenBytes[i] = (uint8_t) (bits >> (56 - 8 * i));
-            // Feed the length without touching `len` again.
-            for (int i = 0; i < 8; ++i)
-            {
-                block[blockLen++] = lenBytes[i];
-                if (blockLen == 64) { processBlock (block); blockLen = 0; }
-            }
-            for (int i = 0; i < 5; ++i)
-            {
-                out[i * 4]     = (uint8_t) (h[i] >> 24);
-                out[i * 4 + 1] = (uint8_t) (h[i] >> 16);
-                out[i * 4 + 2] = (uint8_t) (h[i] >> 8);
-                out[i * 4 + 3] = (uint8_t) h[i];
-            }
-        }
-    };
-
-    juce::String websocketAcceptKey (const juce::String& clientKey)
-    {
-        static const char* guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        juce::String joined = clientKey + guid;
-        Sha1 sha;
-        sha.update (joined.toRawUTF8(), joined.getNumBytesAsUTF8());
-        uint8_t digest[20];
-        sha.finish (digest);
-        return juce::Base64::toBase64 (digest, 20);
-    }
-
     // The LAN IP of this PC, for the URL shown in the plugin UI. Uses a
     // UDP socket "connected" to a public IP (no packet is ever sent) and
     // reads back the local address. Falls back to 127.0.0.1.
@@ -437,8 +366,10 @@ namespace
 
 //==============================================================================
 // The phone page. One file, no app install: open the URL, tap Play.
-// Audio comes over the WebSocket as 16-bit PCM stereo. The page queues
-// it and plays it through the Web Audio API with a small jitter buffer.
+// Audio comes as plain MP3 over HTTP (/stream.mp3) and plays in a
+// normal <audio> element — the path every phone browser already
+// knows, with a few seconds of buffering on load. Play/Stop and the
+// status go over tiny HTTP calls (/play, /stop, /status).
 namespace
 {
     const char* kPhonePage = R"HTML(<!DOCTYPE html>
@@ -446,125 +377,102 @@ namespace
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>PhonePlay</title>
+<title>PhonePlay v3</title>
 <style>
   body { margin: 0; background: #111; color: #eee; font-family: sans-serif; text-align: center; }
-  h1 { font-size: 28px; margin: 28px 0 8px; }
+  h1 { font-size: 28px; margin: 28px 0 4px; }
+  #version { font-size: 14px; color: #777; margin: 0 0 8px; }
   #status { font-size: 16px; color: #aaa; margin: 8px 0 24px; min-height: 22px; }
   #playBtn { width: 220px; height: 220px; border-radius: 50%; border: none;
              background: #ff7a1a; color: #fff; font-size: 34px; font-weight: bold; }
   #playBtn.stop { background: #c0392b; }
-  #rate { font-size: 14px; color: #777; margin-top: 24px; }
+  #stream { font-size: 14px; color: #777; margin-top: 24px; }
 </style>
 </head>
 <body>
 <h1>PhonePlay</h1>
+<div id="version">v3</div>
 <div id="status">Connecting...</div>
 <button id="playBtn">Play</button>
-<div id="rate"></div>
+<div id="stream"></div>
+<audio id="player" preload="none"></audio>
 <script>
-let ws = null;
-let ctx = null;
-let master = null;
-let sampleRate = 44100;
-let playing = false;
-let queue = [];
-let nextTime = 0;
-const statusEl = document.getElementById('status');
-const btn = document.getElementById('playBtn');
-const rateEl = document.getElementById('rate');
+var player = document.getElementById('player');
+var statusEl = document.getElementById('status');
+var streamEl = document.getElementById('stream');
+var btn = document.getElementById('playBtn');
+var playing = false;
+var fadeTimer = null;
 
 function setStatus (t) { statusEl.textContent = t; }
+
+function fadeTo (target, ms) {
+  if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; }
+  var start = player.volume;
+  var t0 = Date.now();
+  fadeTimer = setInterval(function () {
+    var k = Math.min(1, (Date.now() - t0) / ms);
+    player.volume = start + (target - start) * k;
+    if (k >= 1) { clearInterval(fadeTimer); fadeTimer = null; }
+  }, 30);
+}
+
 function setPlaying (p) {
   playing = p;
   btn.textContent = p ? 'Stop' : 'Play';
   btn.classList.toggle('stop', p);
-  if (!p) { queue = []; nextTime = 0; }
-  // Fade the phone audio in and out so the audio session start does
-  // not pop on the phone speaker.
-  if (master && ctx) {
-    const t = ctx.currentTime;
-    master.gain.cancelScheduledValues(t);
-    if (p) {
-      master.gain.setValueAtTime(0, t);
-      master.gain.linearRampToValueAtTime(1, t + 0.1);
-    } else {
-      master.gain.setValueAtTime(master.gain.value, t);
-      master.gain.linearRampToValueAtTime(0, t + 0.05);
-    }
-  }
 }
 
-function schedule () {
-  if (!ctx || !playing) return;
-  if (nextTime < ctx.currentTime) nextTime = ctx.currentTime + 0.05;
-  while (queue.length > 0 && nextTime < ctx.currentTime + 0.30) {
-    const f = queue.shift();
-    const frames = f.length / 2;
-    const buf = ctx.createBuffer(2, frames, sampleRate);
-    const l = buf.getChannelData(0), r = buf.getChannelData(1);
-    for (let i = 0; i < frames; i++) { l[i] = f[i * 2]; r[i] = f[i * 2 + 1]; }
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(master || ctx.destination);
-    src.start(nextTime);
-    nextTime += frames / sampleRate;
-  }
-}
-
-function connect () {
-  ws = new WebSocket('ws://' + location.host + '/ws');
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = function () { setStatus('Connected'); };
-  ws.onmessage = function (e) {
-    if (typeof e.data === 'string') {
-      let m = null;
-      try { m = JSON.parse(e.data); } catch (err) { return; }
-      if (m.type === 'hello') {
-        sampleRate = m.sampleRate || 44100;
-        rateEl.textContent = sampleRate + ' Hz stereo';
-      } else if (m.type === 'status') {
-        setPlaying(!!m.playing);
-        if (m.playing) setStatus('Streaming');
-        else setStatus('Connected');
-      }
-    } else {
-      if (!playing) return;
-      const pcm = new Int16Array(e.data);
-      const f = new Float32Array(pcm.length);
-      for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
-      queue.push(f);
-      schedule();
-    }
-  };
-  ws.onclose = function () {
-    setStatus('Disconnected - retrying...');
-    setPlaying(false);
-    setTimeout(connect, 2000);
-  };
-  ws.onerror = function () { setStatus('Connection error - retrying...'); };
+function cmd (path) {
+  fetch(path, { cache: 'no-store' }).catch(function () {});
 }
 
 btn.onclick = function () {
-  if (!ctx) {
-    ctx = new (window.AudioContext || window.webkitAudioContext)();
-    master = ctx.createGain();
-    master.gain.value = 0;
-    master.connect(ctx.destination);
-  }
-  if (ctx.state === 'suspended') ctx.resume();
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ cmd: playing ? 'stop' : 'play' }));
+  if (!playing) {
+    // Start the audio element inside the tap (iOS needs the gesture),
+    // then tell the plugin to start the transport and the stream.
+    player.src = '/stream.mp3';
+    player.volume = 0;
+    var p = player.play();
+    if (p && p.catch) p.catch(function () {
+      setStatus('Tap Play again - the browser blocked audio');
+    });
+    fadeTo(1, 300);
+    setPlaying(true);
+    setStatus('Streaming');
+    cmd('/play');
   } else {
-    setStatus('Not connected yet - retrying...');
-  }
-  if (playing && master) {
-    master.gain.setValueAtTime(0, ctx.currentTime);
-    master.gain.linearRampToValueAtTime(1, ctx.currentTime + 0.1);
+    cmd('/stop');
+    fadeTo(0, 150);
+    setTimeout(function () {
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+    }, 200);
+    setPlaying(false);
+    setStatus('Stopped');
   }
 };
 
-connect();
+player.addEventListener('error', function () {
+  if (playing) setStatus('Stream lost - tap Play to retry');
+});
+
+function poll () {
+  fetch('/status', { cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (m) {
+      if (m.playing !== playing) setPlaying(m.playing);
+      streamEl.textContent = 'MP3 ' + (m.encoderRate || 44100) + ' Hz stereo';
+      var s = m.playing ? 'Streaming - transport ' + m.transport
+                        : 'Stopped - transport ' + m.transport;
+      if (m.note) s += ' - ' + m.note;
+      setStatus(s);
+    })
+    .catch(function () { setStatus('No connection to the plugin'); });
+}
+setInterval(poll, 2000);
+poll();
 </script>
 </body>
 </html>
@@ -572,98 +480,7 @@ connect();
 }
 
 //==============================================================================
-// Windows transport control: find the Studio One window and send a
-// spacebar keypress (SendInput VK_SPACE). VST3 has no host transport API.
-//
-// v1 found the window by its title text ("studio one"), which proved
-// fragile: on a real Studio One 8 install the search came up empty,
-// the transport never started, and the phone got silence. v2 finds it
-// by process instead — the plugin runs inside Studio One, so the
-// biggest visible top-level window in our own process IS the main
-// window. Title search stays only as a fallback.
-#ifdef _WIN32
-namespace
-{
-    static HWND g_foundStudioOneWindow = nullptr;
-    static LONG g_foundArea = 0;
-
-    // Pass 1: largest visible unowned top-level window in our process.
-    static BOOL CALLBACK findOwnMainWindowProc (HWND hwnd, LPARAM)
-    {
-        if (! IsWindowVisible (hwnd)) return TRUE;
-        if (GetWindow (hwnd, GW_OWNER) != nullptr) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId (hwnd, &pid);
-        if (pid != GetCurrentProcessId()) return TRUE;
-        RECT r {};
-        if (! GetWindowRect (hwnd, &r)) return TRUE;
-        LONG area = (r.right - r.left) * (r.bottom - r.top);
-        if (area > g_foundArea)
-        {
-            g_foundArea = area;
-            g_foundStudioOneWindow = hwnd;
-        }
-        return TRUE;
-    }
-
-    // Pass 2 (fallback): title contains "studio one".
-    static BOOL CALLBACK findStudioOneWindowProc (HWND hwnd, LPARAM)
-    {
-        if (! IsWindowVisible (hwnd)) return TRUE;
-        char title[512] = {};
-        if (GetWindowTextA (hwnd, title, (int) sizeof (title)) <= 0) return TRUE;
-        std::string t = title;
-        std::transform (t.begin(), t.end(), t.begin(),
-                        [] (unsigned char c) { return (char) std::tolower (c); });
-        if (t.find ("studio one") != std::string::npos)
-        {
-            g_foundStudioOneWindow = hwnd;
-            return FALSE; // stop
-        }
-        return TRUE;
-    }
-
-    static HWND findStudioOneWindow()
-    {
-        g_foundStudioOneWindow = nullptr;
-        g_foundArea = 0;
-        EnumWindows (findOwnMainWindowProc, 0);
-        if (g_foundStudioOneWindow != nullptr) return g_foundStudioOneWindow;
-        EnumWindows (findStudioOneWindowProc, 0);
-        return g_foundStudioOneWindow;
-    }
-
-    static bool sendSpacebarToStudioOne()
-    {
-        HWND hwnd = findStudioOneWindow();
-        if (hwnd == nullptr) return false;
-        // The call can come from the phone's network thread, which
-        // Windows blocks from stealing focus. Attach our input to the
-        // foreground thread first, then put the main window in front
-        // and move keyboard focus onto it — otherwise the spacebar
-        // lands in the plugin editor (or its Play button) and the
-        // transport never toggles.
-        HWND fg = GetForegroundWindow();
-        DWORD fgThread = (fg != nullptr) ? GetWindowThreadProcessId (fg, nullptr) : 0;
-        DWORD myThread = GetCurrentThreadId();
-        bool attached = false;
-        if (fgThread != 0 && fgThread != myThread)
-            attached = AttachThreadInput (myThread, fgThread, TRUE) != 0;
-        SetForegroundWindow (hwnd);
-        SetFocus (hwnd);
-        Sleep (50);
-        INPUT input[2] = {};
-        input[0].type = INPUT_KEYBOARD;
-        input[0].ki.wVk = VK_SPACE;
-        input[1].type = INPUT_KEYBOARD;
-        input[1].ki.wVk = VK_SPACE;
-        input[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        bool ok = SendInput (2, input, sizeof (INPUT)) == 2;
-        if (attached) AttachThreadInput (myThread, fgThread, FALSE);
-        return ok;
-    }
-}
-#endif
+// __TRANSPORT_NAMESPACE__
 
 //==============================================================================
 class PhonePlayProcessor : public juce::AudioProcessor
@@ -673,7 +490,7 @@ public:
     ~PhonePlayProcessor() override;
 
     //--- AudioProcessor -------------------------------------------------------
-    const juce::String getName() const override { return "PhonePlay v2"; }
+    const juce::String getName() const override { return "PhonePlay v3"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -689,6 +506,29 @@ public:
     void prepareToPlay (double sampleRate, int) override
     {
         currentSampleRate = (float) sampleRate;
+        // Pick the MP3 encoder rate from the host rate. Shine encodes
+        // MPEG-I rates (32/44.1/48 kHz); integer decimation by
+        // averaging covers 88.2/96/176.4/192 kHz. Anything else falls
+        // back to a linear resample to 44.1 kHz.
+        double sr = sampleRate;
+        if (sr == 44100.0 || sr == 88200.0 || sr == 176400.0)
+        {
+            encoderRate = 44100; decimation = (int) (sr / 44100.0); useLinearResample = false;
+        }
+        else if (sr == 48000.0 || sr == 96000.0 || sr == 192000.0)
+        {
+            encoderRate = 48000; decimation = (int) (sr / 48000.0); useLinearResample = false;
+        }
+        else if (sr == 32000.0)
+        {
+            encoderRate = 32000; decimation = 1; useLinearResample = false;
+        }
+        else
+        {
+            encoderRate = 44100; decimation = 1; useLinearResample = true;
+            resampleStep = sr / 44100.0;
+        }
+        resetFeedState();
         fifo.reset();
     }
 
@@ -719,9 +559,9 @@ public:
 
         if (playing.load())
         {
-            // Capture the input for the phone stream, then mute the
-            // output (PC speakers go silent).
-            writeToFifo (buffer);
+            // Feed the MP3 encoder queue, then mute the output
+            // (PC speakers go silent).
+            feedBuffer (buffer);
             buffer.clear();
         }
         // Not playing: do nothing — the input passes through untouched.
@@ -733,16 +573,18 @@ public:
     //--- PhonePlay ------------------------------------------------------------
     // Thread-safe: the editor button and the phone commands both call
     // this. Flips the playing state and drives the Studio One transport.
-    // The FIFO reset only runs when turning on (no audio thread writes
-    // while stopped, so the reset cannot race a write).
+    // The FIFO/feed reset only runs when turning on (no audio thread
+    // writes while stopped, so the reset cannot race a write).
     void setPlaying (bool shouldPlay)
     {
         if (playing.load() == shouldPlay) return;
         playing.store (shouldPlay);
         if (shouldPlay)
+        {
             fifo.reset();
+            resetFeedState();
+        }
         triggerTransport (shouldPlay);
-        broadcastStatus();
     }
 
     bool isPlaying() const { return playing.load(); }
@@ -761,6 +603,31 @@ public:
     int getClientCount() const { return clientCount.load(); }
     juce::String getTransportNote() const { return transportNote; }
     float getCurrentSampleRate() const { return currentSampleRate; }
+    int getEncoderRate() const { return encoderRate; }
+
+    // Transport state as read from the playhead: "playing", "stopped"
+    // or "unknown" (no playhead seen yet).
+    juce::String getTransportState() const
+    {
+        if (! hasPlayheadState.load()) return "unknown";
+        return hostPlayingCached.load() ? "playing" : "stopped";
+    }
+
+    // Status for the phone page (/status) and the editor.
+    juce::String statusJson() const
+    {
+        juce::String s = "{\"version\":\"v3\",\"playing\":";
+        s += isPlaying() ? "true" : "false";
+        s += ",\"clients\":" + juce::String (clientCount.load());
+        s += ",\"serverPort\":" + juce::String (serverPort.load());
+        s += ",\"transport\":\"" + getTransportState() + "\"";
+        s += ",\"sampleRate\":" + juce::String ((int) currentSampleRate);
+        s += ",\"encoderRate\":" + juce::String (encoderRate);
+        s += ",\"note\":\"";
+        s += transportNote.replace ("\"", "'").replace ("\\", "/").replace ("\n", " ");
+        s += "\"}";
+        return s;
+    }
 
     // Re-read the LAN IP (the PC can get a new DHCP lease mid-session).
     // The editor calls this every few seconds; the URL and QR follow.
@@ -773,7 +640,8 @@ public:
 
 private:
     static constexpr int kFifoCapacitySamples = 768000; // 2 s stereo int16 at 192 kHz
-    static constexpr int kStreamChunkSamples = 1024;    // int16 samples per WebSocket frame (512 stereo frames)
+    static constexpr int kMp3FrameSamples = 1152;       // per channel per encoder pass (MPEG-I)
+    static constexpr int kMp3ChunkSamples = kMp3FrameSamples * 2; // interleaved int16
 
     std::atomic<bool> playing { false };
     std::atomic<bool> hasPlayheadState { false };
@@ -785,6 +653,18 @@ private:
     juce::String transportNote;
     float currentSampleRate = 44100.0f;
 
+    // Encoder feed: the host rate is converted to the encoder rate
+    // (44.1 or 48 kHz) before the samples reach the FIFO.
+    int encoderRate = 44100;
+    int decimation = 1;
+    bool useLinearResample = false;
+    double resampleStep = 1.0;   // input samples per output sample
+    double resamplePhase = 0.0;
+    float resamplePrevL = 0.0f, resamplePrevR = 0.0f;
+    bool resampleHasPrev = false;
+    int decimCount = 0;
+    float decimAccL = 0.0f, decimAccR = 0.0f;
+
     juce::String getLocalIP() const
     {
         juce::ScopedLock lock (ipLock);
@@ -794,28 +674,82 @@ private:
     juce::AbstractFifo fifo;
     std::vector<int16_t> fifoBuffer;
 
-    void writeToFifo (const juce::AudioBuffer<float>& buffer)
+    void resetFeedState()
+    {
+        resamplePhase = 0.0;
+        resamplePrevL = resamplePrevR = 0.0f;
+        resampleHasPrev = false;
+        decimCount = 0;
+        decimAccL = decimAccR = 0.0f;
+    }
+
+    void emitPcmFrame (float l, float r)
+    {
+        int16_t pair[2] = { (int16_t) (juce::jlimit (-1.0f, 1.0f, l) * 32767.0f),
+                            (int16_t) (juce::jlimit (-1.0f, 1.0f, r) * 32767.0f) };
+        pushPcm (pair, 2);
+    }
+
+    // Pushes int16 samples into the FIFO, dropping them if the FIFO is
+    // full (the encoder just starves briefly; the phone skips ahead).
+    void pushPcm (const int16_t* data, int numSamples)
+    {
+        int offset = 0;
+        while (offset < numSamples)
+        {
+            int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+            fifo.prepareToWrite (numSamples - offset, start1, size1, start2, size2);
+            int total = size1 + size2;
+            if (total <= 0) return;
+            for (int i = 0; i < size1; ++i) fifoBuffer[(size_t) (start1 + i)] = data[offset + i];
+            for (int i = 0; i < size2; ++i) fifoBuffer[(size_t) (start2 + i)] = data[offset + size1 + i];
+            fifo.finishedWrite (total);
+            offset += total;
+        }
+    }
+
+    // Converts one audio block to int16 at the encoder rate and feeds
+    // the FIFO: passthrough at 44.1/48/32 kHz, average-decimation at
+    // 88.2/96/176.4/192 kHz, linear resample anywhere else.
+    void feedBuffer (const juce::AudioBuffer<float>& buffer)
     {
         int numSamples = buffer.getNumSamples();
         int numCh = buffer.getNumChannels();
-        int total = numSamples * 2;
-        int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
-        fifo.prepareToWrite (total, start1, size1, start2, size2);
-        auto writeRange = [&] (int start, int size)
+        for (int i = 0; i < numSamples; ++i)
         {
-            for (int i = 0; i < size; ++i)
+            float l = buffer.getSample (0, i);
+            float r = (numCh > 1) ? buffer.getSample (1, i) : l;
+            if (useLinearResample)
             {
-                int frame = (start + i) / 2;
-                int ch = (start + i) % 2;
-                int srcCh = (numCh > 1) ? ch : 0;
-                float v = (frame < numSamples) ? buffer.getSample (srcCh, frame) : 0.0f;
-                fifoBuffer[(size_t) (start + i)] =
-                    (int16_t) (juce::jlimit (-1.0f, 1.0f, v) * 32767.0f);
+                if (! resampleHasPrev)
+                {
+                    resamplePrevL = l; resamplePrevR = r; resampleHasPrev = true;
+                }
+                while (resamplePhase < 1.0)
+                {
+                    float f = (float) resamplePhase;
+                    emitPcmFrame (resamplePrevL + (l - resamplePrevL) * f,
+                                  resamplePrevR + (r - resamplePrevR) * f);
+                    resamplePhase += resampleStep;
+                }
+                resamplePhase -= 1.0;
+                resamplePrevL = l; resamplePrevR = r;
             }
-        };
-        writeRange (start1, size1);
-        writeRange (start2, size2);
-        fifo.finishedWrite (size1 + size2);
+            else if (decimation == 1)
+            {
+                emitPcmFrame (l, r);
+            }
+            else
+            {
+                decimAccL += l; decimAccR += r;
+                if (++decimCount >= decimation)
+                {
+                    emitPcmFrame (decimAccL / (float) decimation,
+                                  decimAccR / (float) decimation);
+                    decimAccL = decimAccR = 0.0f; decimCount = 0;
+                }
+            }
+        }
     }
 
     void triggerTransport (bool wantPlaying)
@@ -842,8 +776,7 @@ private:
         setPlaying (cmd == "play");
     }
 
-    void broadcastStatus();
-    void broadcastPcm (const int16_t* data, int numSamples);
+    void broadcastMp3 (const uint8_t* data, int numBytes);
 
     //--- Server ---------------------------------------------------------------
     struct ClientConnection;
@@ -858,6 +791,18 @@ private:
 };
 
 //==============================================================================
+// One phone connection. Serves the phone page (/), the MP3 stream
+// (/stream.mp3), the play/stop commands (/play, /stop) and the status
+// (/status) over plain HTTP. No WebSocket anywhere: the stream is a
+// normal progressive MP3 download that the phone plays with an
+// <audio> element.
+//
+// The stream thread can block inside send() when a phone stops
+// reading, so socket writes deliberately take no lock: closeSocket()
+// (called from the server shutdown) must be able to close the socket
+// without waiting on a lock held by a blocked send. A concurrent
+// close just makes the send fail, which ends the stream loop. A
+// 5-second send timeout bounds the worst case.
 struct PhonePlayProcessor::ClientConnection : juce::Thread
 {
     ClientConnection (PhonePlayProcessor& p, std::unique_ptr<juce::StreamingSocket> s)
@@ -865,75 +810,86 @@ struct PhonePlayProcessor::ClientConnection : juce::Thread
 
     void run() override
     {
-        if (! readHttpRequest())
+        juce::String path;
+        if (! readHttpRequest (path))
         {
             closeSocket();
             return;
         }
-        if (isWebSocket)
+        if (path == "/stream.mp3")
         {
+            if (! sendStreamHeaders()) { closeSocket(); return; }
+            setSendTimeout();
+            isStream = true;
             owner.clientCount.fetch_add (1);
-            sendText (helloMessage());
-            owner.broadcastStatus();
-            runWebSocketLoop();
+            runStreamLoop();
             owner.clientCount.fetch_sub (1);
-            owner.broadcastStatus();
+        }
+        else if (path == "/play" || path == "/stop")
+        {
+            owner.onPhoneCommand (path == "/play" ? "play" : "stop");
+            sendJson (owner.statusJson());
+        }
+        else if (path == "/status")
+        {
+            sendJson (owner.statusJson());
+        }
+        else if (path == "/" || path.isEmpty())
+        {
+            juce::String page = kPhonePage;
+            juce::String header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
+                + juce::String ((int) page.getNumBytesAsUTF8()) + "\r\nConnection: close\r\n\r\n";
+            writeAll (header.toRawUTF8(), (int) header.getNumBytesAsUTF8());
+            writeAll (page.toRawUTF8(), (int) page.getNumBytesAsUTF8());
+        }
+        else
+        {
+            const char* notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            writeAll (notFound, (int) std::strlen (notFound));
         }
         closeSocket();
     }
 
-    bool isWebSocketConnection() const { return isWebSocket; }
+    bool isStreamConnection() const { return isStream; }
 
-    bool sendText (const juce::String& text)
+    // Called from the server thread: queue one encoded MP3 chunk for
+    // this phone. If the phone falls far behind, the oldest chunks are
+    // dropped so the queue stays bounded and the phone skips ahead
+    // instead of lagging further and further behind.
+    void pushMp3Chunk (const std::shared_ptr<std::vector<uint8_t>>& chunk)
     {
-        auto utf8 = text.toRawUTF8();
-        return sendFrame (0x1, utf8, (int) text.getNumBytesAsUTF8());
-    }
-
-    bool sendBinary (const void* data, int numBytes)
-    {
-        return sendFrame (0x2, data, numBytes);
+        juce::ScopedLock lock (queueLock);
+        mp3Queue.push_back (chunk);
+        queueBytes += (int) chunk->size();
+        while (queueBytes > kMaxStreamQueueBytes && mp3Queue.size() > 1)
+        {
+            queueBytes -= (int) mp3Queue.front()->size();
+            mp3Queue.pop_front();
+        }
+        queueEvent.signal();
     }
 
     void closeSocket()
     {
-        juce::ScopedLock lock (socketLock);
         if (socket != nullptr)
             socket->close();
     }
 
 private:
+    static constexpr int kMaxStreamQueueBytes = 256 * 1024; // ~16 s at 128 kbps
+
     PhonePlayProcessor& owner;
     std::unique_ptr<juce::StreamingSocket> socket;
-    juce::CriticalSection socketLock;
-    bool isWebSocket = false;
+    bool isStream = false;
+    std::deque<std::shared_ptr<std::vector<uint8_t>>> mp3Queue;
+    juce::CriticalSection queueLock;
+    juce::WaitableEvent queueEvent;
+    int queueBytes = 0;
 
-    juce::String helloMessage() const
-    {
-        return "{\"type\":\"hello\",\"sampleRate\":" + juce::String ((int) owner.getCurrentSampleRate())
-             + ",\"channels\":2}";
-    }
-
-    bool readExact (void* dest, int numBytes)
-    {
-        uint8_t* p = (uint8_t*) dest;
-        int remaining = numBytes;
-        while (remaining > 0)
-        {
-            if (threadShouldExit()) return false;
-            int ready = socket->waitUntilReady (true, 100);
-            if (ready < 0) return false;
-            if (ready == 0) continue;
-            int n = socket->read (p, remaining, false);
-            if (n <= 0) return false;
-            p += n; remaining -= n;
-        }
-        return true;
-    }
-
-    // Reads the HTTP request (up to the blank line). Returns false on
-    // timeout, close or oversize. Sets isWebSocket for an upgrade.
-    bool readHttpRequest()
+    // Reads the HTTP request (up to the blank line) and pulls the path
+    // out of the request line. Returns false on timeout, close or
+    // oversize.
+    bool readHttpRequest (juce::String& pathOut)
     {
         juce::String request;
         auto deadline = juce::Time::getCurrentTime() + juce::RelativeTime::seconds (5.0);
@@ -951,117 +907,33 @@ private:
             if (request.contains ("\r\n\r\n")) break;
         }
         if (! request.contains ("\r\n\r\n")) return false;
-
-        auto lower = request.toLowerCase();
         juce::String requestLine = request.upToFirstOccurrenceOf ("\r\n", false, false);
-        if (requestLine.startsWith ("GET /ws")
-            && lower.contains ("upgrade: websocket")
-            && lower.contains ("sec-websocket-key:"))
-        {
-            juce::String key = request.fromFirstOccurrenceOf ("Sec-WebSocket-Key:", false, false)
-                                       .upToFirstOccurrenceOf ("\r\n", false, false).trim();
-            // The header search above used the lower-case copy; pull the
-            // key case-insensitively by scanning the lines.
-            if (key.isEmpty())
-            {
-                for (auto& line : juce::StringArray::fromLines (request))
-                {
-                    if (line.toLowerCase().startsWith ("sec-websocket-key:"))
-                    {
-                        key = line.fromFirstOccurrenceOf (":", false, false).trim();
-                        break;
-                    }
-                }
-            }
-            juce::String response = "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
-                + websocketAcceptKey (key) + "\r\n\r\n";
-            {
-                juce::ScopedLock lock (socketLock);
-                if (socket->write (response.toRawUTF8(), (int) response.getNumBytesAsUTF8()) <= 0)
-                    return false;
-            }
-            isWebSocket = true;
-            return true;
-        }
-        if (requestLine.startsWith ("GET / "))
-        {
-            juce::String page = kPhonePage;
-            juce::String header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
-                + juce::String ((int) page.getNumBytesAsUTF8()) + "\r\nConnection: close\r\n\r\n";
-            {
-                juce::ScopedLock lock (socketLock);
-                socket->write (header.toRawUTF8(), (int) header.getNumBytesAsUTF8());
-                socket->write (page.toRawUTF8(), (int) page.getNumBytesAsUTF8());
-            }
-            return false; // page served; the connection closes
-        }
-        {
-            juce::String notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            juce::ScopedLock lock (socketLock);
-            socket->write (notFound.toRawUTF8(), (int) notFound.getNumBytesAsUTF8());
-        }
-        return false;
+        auto parts = juce::StringArray::fromTokens (requestLine, " ", "");
+        if (parts.size() < 2) return false;
+        pathOut = parts[1].upToFirstOccurrenceOf ("?", false, false);
+        return true;
     }
 
-    void runWebSocketLoop()
+    bool sendStreamHeaders()
     {
-        while (! threadShouldExit())
-        {
-            uint8_t header[2];
-            if (! readExact (header, 2)) return;
-            uint8_t opcode = header[0] & 0x0F;
-            bool masked = (header[1] & 0x80) != 0;
-            uint64_t payloadLen = header[1] & 0x7F;
-            if (payloadLen == 126)
-            {
-                uint8_t ext[2];
-                if (! readExact (ext, 2)) return;
-                payloadLen = ((uint64_t) ext[0] << 8) | ext[1];
-            }
-            else if (payloadLen == 127)
-            {
-                uint8_t ext[8];
-                if (! readExact (ext, 8)) return;
-                payloadLen = 0;
-                for (int i = 0; i < 8; ++i) payloadLen = (payloadLen << 8) | ext[i];
-            }
-            if (payloadLen > 1024 * 1024) return; // sanity cap
-            uint8_t mask[4] = {};
-            if (masked && ! readExact (mask, 4)) return;
-            std::vector<uint8_t> payload ((size_t) payloadLen);
-            if (payloadLen > 0 && ! readExact (payload.data(), (int) payloadLen)) return;
-            if (masked)
-                for (size_t i = 0; i < payload.size(); ++i)
-                    payload[i] ^= mask[i % 4];
+        juce::String header = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n"
+            "Cache-Control: no-cache, no-store\r\nConnection: keep-alive\r\n\r\n";
+        return writeAll (header.toRawUTF8(), (int) header.getNumBytesAsUTF8());
+    }
 
-            if (opcode == 0x8) return; // close
-            if (opcode == 0x9) // ping -> pong
-            {
-                sendFrame (0xA, payload.data(), (int) payload.size());
-                continue;
-            }
-            if (opcode == 0x1) // text: a command from the phone
-            {
-                juce::String text ((const char*) payload.data(), payload.size());
-                if (auto json = juce::JSON::parse (text))
-                {
-                    if (auto* obj = json.getDynamicObject())
-                    {
-                        juce::String cmd = obj->getProperty ("cmd").toString();
-                        if (cmd.isNotEmpty())
-                            owner.onPhoneCommand (cmd);
-                    }
-                }
-            }
-            // Binary frames from a phone carry no audio; ignore them.
-        }
+    bool sendJson (const juce::String& body)
+    {
+        juce::String header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + juce::String ((int) body.getNumBytesAsUTF8()) + "\r\nConnection: close\r\n\r\n";
+        if (! writeAll (header.toRawUTF8(), (int) header.getNumBytesAsUTF8())) return false;
+        return writeAll (body.toRawUTF8(), (int) body.getNumBytesAsUTF8());
     }
 
     // Loops a socket write until the whole buffer is sent (a single
     // send() can write fewer bytes than asked for).
     bool writeAll (const void* data, int numBytes)
     {
+        if (socket == nullptr) return false;
         const uint8_t* p = (const uint8_t*) data;
         int remaining = numBytes;
         while (remaining > 0)
@@ -1073,44 +945,52 @@ private:
         return true;
     }
 
-    bool sendFrame (uint8_t opcode, const void* payload, int payloadSize)
+    // Bounds how long a send to a stalled phone can block (5 s), so a
+    // stuck stream thread always exits on its own.
+    void setSendTimeout()
     {
-        uint8_t header[10];
-        int headerLen = 0;
-        header[0] = (uint8_t) (0x80 | opcode);
-        if (payloadSize < 126)
+        if (socket == nullptr) return;
+    #ifdef _WIN32
+        DWORD timeoutMs = 5000;
+        setsockopt ((SOCKET) socket->getRawSocketHandle(), SOL_SOCKET, SO_SNDTIMEO,
+                    (const char*) &timeoutMs, (socklen_t) sizeof (timeoutMs));
+    #else
+        timeval tv{};
+        tv.tv_sec = 5; tv.tv_usec = 0;
+        setsockopt (socket->getRawSocketHandle(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
+    #endif
+    }
+
+    void runStreamLoop()
+    {
+        while (! threadShouldExit())
         {
-            header[1] = (uint8_t) payloadSize;
-            headerLen = 2;
+            std::shared_ptr<std::vector<uint8_t>> chunk;
+            {
+                juce::ScopedLock lock (queueLock);
+                if (! mp3Queue.empty())
+                {
+                    chunk = mp3Queue.front();
+                    mp3Queue.pop_front();
+                    queueBytes -= (int) chunk->size();
+                }
+            }
+            if (chunk != nullptr)
+            {
+                if (! writeAll (chunk->data(), (int) chunk->size())) return;
+                continue;
+            }
+            queueEvent.wait (100);
         }
-        else if (payloadSize <= 0xFFFF)
-        {
-            header[1] = 126;
-            header[2] = (uint8_t) (payloadSize >> 8);
-            header[3] = (uint8_t) payloadSize;
-            headerLen = 4;
-        }
-        else
-        {
-            header[1] = 127;
-            for (int i = 0; i < 8; ++i)
-                header[2 + i] = (uint8_t) (payloadSize >> (56 - 8 * i));
-            headerLen = 10;
-        }
-        // No waitUntilReady() here: it takes the socket's read lock for
-        // the whole select() wait, and the client thread sits in that
-        // wait almost constantly, so the check always fails and no PCM
-        // ever leaves. JUCE's write takes no lock and a send() from the
-        // server thread runs fine beside the client's reads.
-        juce::ScopedLock lock (socketLock);
-        if (socket == nullptr || ! socket->isConnected()) return false;
-        if (! writeAll (header, headerLen)) return false;
-        if (payloadSize > 0 && ! writeAll (payload, payloadSize)) return false;
-        return true;
     }
 };
 
 //==============================================================================
+// Accepts phone connections and runs the MP3 encoder. The encoder
+// follows the playing state: created when play starts (at the rate
+// the processor picked in prepareToPlay), flushed and closed when
+// play stops. A sample-rate change mid-session closes it too, so the
+// next pass recreates it at the new rate.
 struct PhonePlayProcessor::ServerThread : juce::Thread
 {
     explicit ServerThread (PhonePlayProcessor& p)
@@ -1131,7 +1011,7 @@ struct PhonePlayProcessor::ServerThread : juce::Thread
         }
         if (listener == nullptr) return; // no free port; UI shows it
 
-        int16_t chunk[kStreamChunkSamples];
+        int16_t chunk[PhonePlayProcessor::kMp3ChunkSamples];
         while (! threadShouldExit())
         {
             if (listener->waitUntilReady (true, 5) > 0)
@@ -1148,22 +1028,11 @@ struct PhonePlayProcessor::ServerThread : juce::Thread
                 }
             }
             pruneDeadConnections();
-            // Drain the stream FIFO and broadcast each chunk to the phones.
-            while (owner.fifo.getNumReady() >= kStreamChunkSamples)
-            {
-                int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
-                owner.fifo.prepareToRead (kStreamChunkSamples, start1, size1, start2, size2);
-                int total = size1 + size2;
-                if (total <= 0) break;
-                for (int i = 0; i < size1; ++i) chunk[i] = owner.fifoBuffer[(size_t) (start1 + i)];
-                for (int i = 0; i < size2; ++i) chunk[size1 + i] = owner.fifoBuffer[(size_t) (start2 + i)];
-                owner.fifo.finishedRead (total);
-                owner.broadcastPcm (chunk, total);
-                if (total < kStreamChunkSamples) break;
-            }
+            runEncoder (chunk);
         }
 
-        // Shutdown: stop every client, then clear the list.
+        // Shutdown: stop the encoder, stop every client, clear the list.
+        closeEncoder();
         {
             juce::ScopedLock lock (connectionsLock);
             for (auto& conn : connections)
@@ -1194,6 +1063,8 @@ private:
     std::unique_ptr<juce::StreamingSocket> listener;
     juce::CriticalSection connectionsLock;
     std::vector<std::shared_ptr<ClientConnection>> connections;
+    shine_t encoder = nullptr;
+    int encoderRateCreated = 0;
 
     void pruneDeadConnections()
     {
@@ -1204,9 +1075,64 @@ private:
                             { return ! c->isThreadRunning(); }),
             connections.end());
     }
+
+    static shine_t createEncoder (int sampleRate)
+    {
+        shine_config_t config;
+        config.wave.channels = PCM_STEREO;
+        config.wave.samplerate = sampleRate;
+        shine_set_config_mpeg_defaults (&config.mpeg);
+        config.mpeg.bitr = 128;
+        config.mpeg.mode = STEREO;
+        if (shine_check_config (sampleRate, 128) < 0) return nullptr;
+        return shine_initialise (&config);
+    }
+
+    void closeEncoder()
+    {
+        if (encoder == nullptr) return;
+        int written = 0;
+        if (unsigned char* out = shine_flush (encoder, &written))
+            if (written > 0) owner.broadcastMp3 (out, written);
+        shine_close (encoder);
+        encoder = nullptr;
+        encoderRateCreated = 0;
+    }
+
+    void runEncoder (int16_t* chunk)
+    {
+        if (owner.isPlaying() && encoder == nullptr)
+        {
+            encoder = createEncoder (owner.getEncoderRate());
+            if (encoder != nullptr)
+                encoderRateCreated = owner.getEncoderRate();
+        }
+        if (encoder != nullptr
+            && (! owner.isPlaying() || owner.getEncoderRate() != encoderRateCreated))
+            closeEncoder();
+        if (encoder == nullptr) return;
+
+        int chunkSamples = shine_samples_per_pass (encoder) * 2;
+        while (owner.fifo.getNumReady() >= chunkSamples)
+        {
+            int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+            owner.fifo.prepareToRead (chunkSamples, start1, size1, start2, size2);
+            int total = size1 + size2;
+            if (total <= 0) break;
+            for (int i = 0; i < size1; ++i) chunk[i] = owner.fifoBuffer[(size_t) (start1 + i)];
+            for (int i = 0; i < size2; ++i) chunk[size1 + i] = owner.fifoBuffer[(size_t) (start2 + i)];
+            owner.fifo.finishedRead (total);
+            if (total < chunkSamples) break; // partial: wait for the rest
+            int written = 0;
+            unsigned char* out = shine_encode_buffer_interleaved (encoder, chunk, &written);
+            if (out != nullptr && written > 0)
+                owner.broadcastMp3 (out, written);
+        }
+    }
 };
 
 //==============================================================================
+
 struct PhonePlayProcessor::MdnsThread : juce::Thread
 {
     explicit MdnsThread (PhonePlayProcessor& p)
@@ -1373,23 +1299,13 @@ PhonePlayProcessor::~PhonePlayProcessor()
     }
 }
 
-void PhonePlayProcessor::broadcastStatus()
+void PhonePlayProcessor::broadcastMp3 (const uint8_t* data, int numBytes)
 {
     if (server == nullptr) return;
-    juce::String msg = "{\"type\":\"status\",\"playing\":";
-    msg += isPlaying() ? "true" : "false";
-    msg += "}";
+    auto chunk = std::make_shared<std::vector<uint8_t>> (data, data + numBytes);
     for (auto& conn : server->snapshotConnections())
-        if (conn->isWebSocketConnection() && conn->isThreadRunning())
-            conn->sendText (msg);
-}
-
-void PhonePlayProcessor::broadcastPcm (const int16_t* data, int numSamples)
-{
-    if (server == nullptr) return;
-    for (auto& conn : server->snapshotConnections())
-        if (conn->isWebSocketConnection() && conn->isThreadRunning())
-            conn->sendBinary (data, numSamples * (int) sizeof (int16_t));
+        if (conn->isStreamConnection() && conn->isThreadRunning())
+            conn->pushMp3Chunk (chunk);
 }
 
 //==============================================================================
@@ -1400,6 +1316,14 @@ public:
         : juce::AudioProcessorEditor (p), processor (p)
     {
         setSize (360, 400);
+
+        // Big version label, so nobody has to guess which build is
+        // loaded (v1 and v2 looked identical; v2's only tell was a
+        // faded click on the phone).
+        versionLabel.setText ("PhonePlay v3", juce::dontSendNotification);
+        versionLabel.setJustificationType (juce::Justification::centred);
+        versionLabel.setFont (juce::Font (26.0f, juce::Font::bold));
+        addAndMakeVisible (versionLabel);
 
         playButton.setButtonText ("Play");
         playButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xFFFF7A1A));
@@ -1423,10 +1347,18 @@ public:
         mdnsLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible (mdnsLabel);
 
+        // Status display: server state (port, phones connected),
+        // stream state (MP3 on/off), transport state as read from the
+        // playhead, and the last failure note.
         statusLabel.setJustificationType (juce::Justification::centred);
         statusLabel.setFont (juce::Font (14.0f));
         statusLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible (statusLabel);
+
+        transportLabel.setJustificationType (juce::Justification::centred);
+        transportLabel.setFont (juce::Font (14.0f));
+        transportLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (transportLabel);
 
         noteLabel.setJustificationType (juce::Justification::centred);
         noteLabel.setFont (juce::Font (13.0f));
@@ -1440,21 +1372,25 @@ public:
 
     void resized() override
     {
-        playButton.setBounds (80, 16, 200, 64);
-        qrImage.setBounds (90, 92, 180, 180);
-        urlLabel.setBounds (10, 282, 340, 22);
-        mdnsLabel.setBounds (10, 306, 340, 20);
-        statusLabel.setBounds (10, 330, 340, 20);
-        noteLabel.setBounds (10, 366, 340, 18);
+        versionLabel.setBounds (10, 4, 340, 30);
+        playButton.setBounds (80, 40, 200, 56);
+        qrImage.setBounds (95, 104, 170, 170);
+        urlLabel.setBounds (10, 280, 340, 20);
+        mdnsLabel.setBounds (10, 302, 340, 18);
+        statusLabel.setBounds (10, 322, 340, 18);
+        transportLabel.setBounds (10, 342, 340, 18);
+        noteLabel.setBounds (10, 362, 340, 18);
     }
 
 private:
     PhonePlayProcessor& processor;
     juce::TextButton playButton;
     juce::ImageComponent qrImage;
+    juce::Label versionLabel;
     juce::Label urlLabel;
     juce::Label mdnsLabel;
     juce::Label statusLabel;
+    juce::Label transportLabel;
     juce::Label noteLabel;
     juce::String lastQrUrl;
     int ticksSinceIpRefresh = 0;
@@ -1486,13 +1422,19 @@ private:
                                                       : juce::String(),
                            juce::dontSendNotification);
         int clients = processor.getClientCount();
-        juce::String status = (clients > 0)
-            ? "Phone: connected (" + juce::String (clients) + ")"
-            : "Phone: not connected";
-        juce::String note = processor.getTransportNote();
-        if (note.isNotEmpty())
-            status += " - " + note;
+        juce::String status = (processor.getServerPort() > 0)
+            ? "Server: port " + juce::String (processor.getServerPort())
+            : "Server: not running";
+        status += (clients > 0)
+            ? " - " + juce::String (clients) + (clients == 1 ? " phone" : " phones")
+            : " - no phone";
+        status += playing ? " - MP3 stream on" : " - MP3 stream off";
         statusLabel.setText (status, juce::dontSendNotification);
+        transportLabel.setText ("Transport: " + processor.getTransportState(),
+                               juce::dontSendNotification);
+        juce::String note = processor.getTransportNote();
+        noteLabel.setText (note.isNotEmpty() ? note : "Same Wi-Fi only",
+                          juce::dontSendNotification);
     }
 };
 
