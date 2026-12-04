@@ -18,10 +18,9 @@ jobs:
       - name: Build release zip
         run: |
           ls -R pkg
-          cp "Install PhonePlay.bat" pkg/
-          cd pkg
-          zip -r ../phoneplay-v3.zip "PhonePlay v3.vst3" "Install PhonePlay.bat"
-          cd ..
+          mkdir -p "PhonePlay v3.vst3"
+          cp -r pkg/Contents "PhonePlay v3.vst3/"
+          zip -r phoneplay-v3.zip "PhonePlay v3.vst3" "Install PhonePlay.bat"
           ls -l phoneplay-v3.zip
           sha256sum phoneplay-v3.zip
           unzip -l phoneplay-v3.zip
@@ -29,4 +28,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          gh release delete v3 --yes --cleanup-tag || true
           gh release create v3 phoneplay-v3.zip --title "PhonePlay v3" --notes "PhonePlay v3"
