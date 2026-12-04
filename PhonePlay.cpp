@@ -20,14 +20,25 @@
 // spacebar when the cached host transport state says it is needed
 // (Play while stopped, Stop while playing), so it does not toggle the
 // transport the wrong way when Studio One already plays.
+// Winsock first: windows.h pulls in the old winsock.h (v1) unless
+// winsock2.h is already included, and ws2tcpip.h needs the winsock2
+// types (ip_mreq, inet_ntop, IP_MSFILTER). JUCE also includes
+// windows.h, so these must come before the JUCE headers too.
+#ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <winsock2.h>
+ #include <ws2tcpip.h>
+ #include <windows.h>
+#endif
+
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "qrcodegen.hpp"
 
 #ifdef _WIN32
- #include <windows.h>
- #include <ws2tcpip.h>
  #include <string>
  #include <algorithm>
 #else
