@@ -15,4 +15,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PhonePlay-windows-latest
-          path: build/PhonePlay_artefacts/Release/VST3/PhonePlay v1.vst3
+          path: build/PhonePlay_artefacts/Release/VST3/PhonePlay v2.vst3
