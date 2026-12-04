@@ -28,7 +28,7 @@ juce_add_plugin(PhonePlay
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE)
 
-target_sources(PhonePlay PRIVATE PhonePlay.cpp)
+target_sources(PhonePlay PRIVATE PhonePlay.cpp qrcodegen.cpp)
 
 target_compile_definitions(PhonePlay PUBLIC
     JUCE_WEB_BROWSER=0

@@ -3,6 +3,9 @@
 // The plugin runs a small web server on the local network (port 8080).
 // Open the shown URL on a phone (same Wi-Fi, no app install) and the
 // phone page plays the mix and has its own Play/Stop button.
+// Reaching the page is trivial: scan the QR code in the plugin UI
+// (zero typing), or type http://phoneplay.local (mDNS), or use the
+// raw IP URL shown under the QR code.
 // Play: start the Studio One transport (spacebar, see below), mute the
 // plugin output (PC speakers go silent) and stream the stereo mix to
 // the phone over WebSocket as 16-bit PCM. Stop: stop streaming, unmute
@@ -20,9 +23,11 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "qrcodegen.hpp"
 
 #ifdef _WIN32
  #include <windows.h>
+ #include <ws2tcpip.h>
  #include <string>
  #include <algorithm>
 #else
@@ -172,6 +177,250 @@ namespace
         ::close (s);
         return ip;
     #endif
+    }
+
+    // Render a QR code for the given text into a square image (white
+    // background, black modules, 4-module quiet zone). Empty image if
+    // the text cannot be encoded.
+    juce::Image renderQrCode (const juce::String& text, int pixels)
+    {
+        // QrCode has no default constructor, so build it in place.
+        std::unique_ptr<qrcodegen::QrCode> qr;
+        try
+        {
+            qr = std::make_unique<qrcodegen::QrCode> (
+                qrcodegen::QrCode::encodeText (text.toRawUTF8(), qrcodegen::QrCode::Ecc::MEDIUM));
+        }
+        catch (...) { return {}; }
+        const int border = 4;
+        int total = qr->getSize() + border * 2;
+        juce::Image img (juce::Image::RGB, pixels, pixels, true);
+        juce::Graphics g (img);
+        g.fillAll (juce::Colours::white);
+        g.setColour (juce::Colours::black);
+        float scale = (float) pixels / (float) total;
+        for (int y = 0; y < qr->getSize(); ++y)
+            for (int x = 0; x < qr->getSize(); ++x)
+                if (qr->getModule (x, y))
+                    g.fillRect ((x + border) * scale, (y + border) * scale, scale + 0.5f, scale + 0.5f);
+        return img;
+    }
+}
+
+//==============================================================================
+// Minimal mDNS responder (RFC 6762). The plugin announces the name
+// "phoneplay.local" so a phone can open http://phoneplay.local
+// instead of typing the IP. It answers A queries for phoneplay.local
+// and PTR/SRV/TXT queries for the _http._tcp service, and sends
+// unsolicited announcements so caches pick the name up. If UDP 5353
+// is already held (e.g. by Bonjour), the bind fails and mDNS stays
+// off — the QR code and the raw IP URL still work. Query responses
+// go back unicast to the querier; announcements go multicast.
+namespace
+{
+    constexpr uint16_t kMdnsPort = 5353;
+    const char* kMdnsName = "phoneplay.local";
+    const char* kMdnsService = "PhonePlay._http._tcp.local";
+    const char* kMdnsServiceType = "_http._tcp.local";
+
+    void mdnsAppendU16 (std::vector<uint8_t>& buf, uint16_t v)
+    {
+        buf.push_back ((uint8_t) (v >> 8));
+        buf.push_back ((uint8_t) v);
+    }
+
+    void mdnsAppendU32 (std::vector<uint8_t>& buf, uint32_t v)
+    {
+        buf.push_back ((uint8_t) (v >> 24));
+        buf.push_back ((uint8_t) (v >> 16));
+        buf.push_back ((uint8_t) (v >> 8));
+        buf.push_back ((uint8_t) v);
+    }
+
+    // Encode a dotted name as DNS labels (no compression).
+    void mdnsAppendName (std::vector<uint8_t>& buf, const std::string& name)
+    {
+        size_t start = 0;
+        for (;;)
+        {
+            size_t dot = name.find ('.', start);
+            std::string label = (dot == std::string::npos)
+                ? name.substr (start) : name.substr (start, dot - start);
+            buf.push_back ((uint8_t) label.size());
+            buf.insert (buf.end(), label.begin(), label.end());
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+        }
+        buf.push_back (0);
+    }
+
+    // Read a DNS name from a packet (handles compression pointers).
+    // False if the name runs past the end of the packet.
+    bool mdnsReadName (const uint8_t* data, int len, int& offset, std::string& out)
+    {
+        out.clear();
+        int pos = offset;
+        int jumps = 0;
+        int endPos = -1;
+        while (pos < len)
+        {
+            uint8_t b = data[pos];
+            if (b == 0)
+            {
+                offset = (endPos >= 0) ? endPos : pos + 1;
+                return true;
+            }
+            if ((b & 0xC0) == 0xC0)
+            {
+                if (pos + 1 >= len || ++jumps > 8) return false;
+                if (endPos < 0) endPos = pos + 2;
+                pos = ((b & 0x3F) << 8) | data[pos + 1];
+                continue;
+            }
+            int labelLen = b;
+            if (pos + 1 + labelLen > len) return false;
+            if (! out.empty()) out += '.';
+            out.append ((const char*) data + pos + 1, (size_t) labelLen);
+            pos += 1 + labelLen;
+        }
+        return false;
+    }
+
+    uint16_t mdnsReadU16 (const uint8_t* data, int offset)
+    {
+        return (uint16_t) (((uint16_t) data[offset] << 8) | data[offset + 1]);
+    }
+
+    std::string mdnsLower (std::string s)
+    {
+        for (auto& c : s) c = (char) std::tolower ((unsigned char) c);
+        return s;
+    }
+
+    void mdnsAppendARecord (std::vector<uint8_t>& buf, const std::string& ip)
+    {
+        mdnsAppendName (buf, kMdnsName);
+        mdnsAppendU16 (buf, 1);      // TYPE A
+        mdnsAppendU16 (buf, 0x8001); // CLASS IN + cache-flush
+        mdnsAppendU32 (buf, 120);    // TTL seconds
+        mdnsAppendU16 (buf, 4);
+        in_addr addr{};
+        addr.s_addr = inet_addr (ip.c_str());
+        const uint8_t* bytes = (const uint8_t*) &addr.s_addr;
+        buf.insert (buf.end(), bytes, bytes + 4);
+    }
+
+    void mdnsAppendPtrRecord (std::vector<uint8_t>& buf)
+    {
+        mdnsAppendName (buf, kMdnsServiceType);
+        mdnsAppendU16 (buf, 12); // TYPE PTR
+        mdnsAppendU16 (buf, 1);  // CLASS IN
+        mdnsAppendU32 (buf, 4500);
+        std::vector<uint8_t> rdata;
+        mdnsAppendName (rdata, kMdnsService);
+        mdnsAppendU16 (buf, (uint16_t) rdata.size());
+        buf.insert (buf.end(), rdata.begin(), rdata.end());
+    }
+
+    void mdnsAppendSrvRecord (std::vector<uint8_t>& buf, int port)
+    {
+        mdnsAppendName (buf, kMdnsService);
+        mdnsAppendU16 (buf, 33);     // TYPE SRV
+        mdnsAppendU16 (buf, 0x8001); // CLASS IN + cache-flush
+        mdnsAppendU32 (buf, 120);
+        std::vector<uint8_t> rdata;
+        mdnsAppendU16 (rdata, 0); // priority
+        mdnsAppendU16 (rdata, 0); // weight
+        mdnsAppendU16 (rdata, (uint16_t) port);
+        mdnsAppendName (rdata, kMdnsName);
+        mdnsAppendU16 (buf, (uint16_t) rdata.size());
+        buf.insert (buf.end(), rdata.begin(), rdata.end());
+    }
+
+    void mdnsAppendTxtRecord (std::vector<uint8_t>& buf)
+    {
+        mdnsAppendName (buf, kMdnsService);
+        mdnsAppendU16 (buf, 16);     // TYPE TXT
+        mdnsAppendU16 (buf, 0x8001); // CLASS IN + cache-flush
+        mdnsAppendU32 (buf, 4500);
+        const char* txt = "path=/";
+        size_t txtLen = std::strlen (txt);
+        mdnsAppendU16 (buf, (uint16_t) (1 + txtLen));
+        buf.push_back ((uint8_t) txtLen);
+        buf.insert (buf.end(), txt, txt + txtLen);
+    }
+
+    // Parse the questions of a query packet and build a response with
+    // every matching record (all in the answer section). False when
+    // nothing matches or the packet is not a query.
+    bool mdnsBuildResponse (const uint8_t* data, int len, const std::string& ip,
+                            int port, std::vector<uint8_t>& out)
+    {
+        if (len < 12) return false;
+        if ((mdnsReadU16 (data, 2) & 0x8000) != 0) return false; // a response
+        uint16_t qd = mdnsReadU16 (data, 4);
+        if (qd == 0) return false;
+        int offset = 12;
+        std::vector<uint8_t> records;
+        int count = 0;
+        for (int i = 0; i < qd; ++i)
+        {
+            std::string name;
+            if (! mdnsReadName (data, len, offset, name)) return false;
+            if (offset + 4 > len) return false;
+            uint16_t qtype = mdnsReadU16 (data, offset);
+            uint16_t qclass = mdnsReadU16 (data, offset + 2) & 0x7FFF;
+            offset += 4;
+            if (qclass != 1) continue;
+            std::string lower = mdnsLower (name);
+            if (lower == kMdnsName && (qtype == 1 || qtype == 255))
+            {
+                mdnsAppendARecord (records, ip); ++count;
+            }
+            else if (lower == kMdnsServiceType && (qtype == 12 || qtype == 255))
+            {
+                mdnsAppendPtrRecord (records); ++count;
+                mdnsAppendSrvRecord (records, port); ++count;
+                mdnsAppendTxtRecord (records); ++count;
+                mdnsAppendARecord (records, ip); ++count;
+            }
+            else if (lower == mdnsLower (kMdnsService)
+                     && (qtype == 33 || qtype == 16 || qtype == 255))
+            {
+                if (qtype == 33 || qtype == 255) { mdnsAppendSrvRecord (records, port); ++count; }
+                if (qtype == 16 || qtype == 255) { mdnsAppendTxtRecord (records); ++count; }
+                if (qtype == 255) { mdnsAppendARecord (records, ip); ++count; }
+            }
+        }
+        if (count == 0) return false;
+        out.clear();
+        mdnsAppendU16 (out, 0);      // ID (0 for mDNS)
+        mdnsAppendU16 (out, 0x8400); // flags: response, authoritative
+        mdnsAppendU16 (out, 0);      // QDCOUNT
+        mdnsAppendU16 (out, (uint16_t) count);
+        mdnsAppendU16 (out, 0);      // NSCOUNT
+        mdnsAppendU16 (out, 0);      // ARCOUNT
+        out.insert (out.end(), records.begin(), records.end());
+        return true;
+    }
+
+    // Unsolicited announcement: the service records, sent multicast so
+    // caches on the network pick the name up.
+    void mdnsBuildAnnouncement (const std::string& ip, int port, std::vector<uint8_t>& out)
+    {
+        std::vector<uint8_t> records;
+        mdnsAppendPtrRecord (records);
+        mdnsAppendSrvRecord (records, port);
+        mdnsAppendTxtRecord (records);
+        mdnsAppendARecord (records, ip);
+        out.clear();
+        mdnsAppendU16 (out, 0);
+        mdnsAppendU16 (out, 0x8400);
+        mdnsAppendU16 (out, 0);
+        mdnsAppendU16 (out, 4);
+        mdnsAppendU16 (out, 0);
+        mdnsAppendU16 (out, 0);
+        out.insert (out.end(), records.begin(), records.end());
     }
 }
 
@@ -422,11 +671,25 @@ public:
     {
         int port = serverPort.load();
         if (port <= 0) return "Server not running";
-        return "http://" + localIP + ":" + juce::String (port);
+        return "http://" + getLocalIP() + ":" + juce::String (port);
     }
+    // Short typed fallback (mDNS). Only useful when the mDNS
+    // responder is running; the QR code always holds the IP URL.
+    juce::String getMdnsUrl() const { return "http://phoneplay.local"; }
+    bool isMdnsRunning() const; // defined after MdnsThread (incomplete type here)
+    std::string getLocalIPString() const { return getLocalIP().toStdString(); }
     int getClientCount() const { return clientCount.load(); }
     juce::String getTransportNote() const { return transportNote; }
     float getCurrentSampleRate() const { return currentSampleRate; }
+
+    // Re-read the LAN IP (the PC can get a new DHCP lease mid-session).
+    // The editor calls this every few seconds; the URL and QR follow.
+    void refreshNetwork()
+    {
+        juce::String fresh = getLocalIPAddress();
+        juce::ScopedLock lock (ipLock);
+        localIP = fresh;
+    }
 
 private:
     static constexpr int kFifoCapacitySamples = 768000; // 2 s stereo int16 at 192 kHz
@@ -438,8 +701,15 @@ private:
     std::atomic<int> serverPort { -1 };
     std::atomic<int> clientCount { 0 };
     juce::String localIP;
+    mutable juce::CriticalSection ipLock;
     juce::String transportNote;
     float currentSampleRate = 44100.0f;
+
+    juce::String getLocalIP() const
+    {
+        juce::ScopedLock lock (ipLock);
+        return localIP;
+    }
 
     juce::AbstractFifo fifo;
     std::vector<int16_t> fifoBuffer;
@@ -498,10 +768,13 @@ private:
     //--- Server ---------------------------------------------------------------
     struct ClientConnection;
     struct ServerThread;
+    struct MdnsThread;
     std::unique_ptr<ServerThread> server;
+    std::unique_ptr<MdnsThread> mdns;
 
     friend struct ClientConnection;
     friend struct ServerThread;
+    friend struct MdnsThread;
 };
 
 //==============================================================================
@@ -854,6 +1127,137 @@ private:
 };
 
 //==============================================================================
+struct PhonePlayProcessor::MdnsThread : juce::Thread
+{
+    explicit MdnsThread (PhonePlayProcessor& p)
+        : Thread ("PhonePlayMdns"), owner (p) {}
+
+    void run() override
+    {
+    #ifdef _WIN32
+        WSADATA wsa;
+        if (WSAStartup (MAKEWORD (2, 2), &wsa) != 0) return;
+    #endif
+        SOCKET_TYPE fd = mdnsCreateSocket();
+        if (! mdnsValidSocket (fd)) { mdnsCleanupWinsock(); return; }
+        if (! mdnsBindAndJoin (fd))
+        {
+            // UDP 5353 is held (e.g. by Bonjour). mDNS stays off;
+            // the QR code and the raw IP URL still work.
+            mdnsCloseSocket (fd);
+            mdnsCleanupWinsock();
+            return;
+        }
+        running.store (true);
+        sendAnnouncement (fd);
+        int64_t lastAnnounce = juce::Time::currentTimeMillis();
+        uint8_t buf[1500];
+        while (! threadShouldExit())
+        {
+            sockaddr_in from{};
+            socklen_t fromLen = (socklen_t) sizeof (from);
+            int n = (int) recvfrom (fd, (char*) buf, sizeof (buf), 0,
+                                    (sockaddr*) &from, &fromLen);
+            if (n > 0)
+            {
+                std::vector<uint8_t> resp;
+                if (mdnsBuildResponse (buf, n, owner.getLocalIPString(),
+                                       owner.getServerPort(), resp))
+                    sendto (fd, (const char*) resp.data(), (int) resp.size(), 0,
+                            (sockaddr*) &from, fromLen);
+            }
+            if (juce::Time::currentTimeMillis() - lastAnnounce > 60000)
+            {
+                sendAnnouncement (fd);
+                lastAnnounce = juce::Time::currentTimeMillis();
+            }
+        }
+        running.store (false);
+        mdnsCloseSocket (fd);
+        mdnsCleanupWinsock();
+    }
+
+    bool isRunning() const { return running.load(); }
+
+private:
+    PhonePlayProcessor& owner;
+    std::atomic<bool> running { false };
+
+#ifdef _WIN32
+    using SOCKET_TYPE = SOCKET;
+    static bool mdnsValidSocket (SOCKET_TYPE s) { return s != INVALID_SOCKET; }
+    static void mdnsCloseSocket (SOCKET_TYPE s) { closesocket (s); }
+    static void mdnsCleanupWinsock() { WSACleanup(); }
+#else
+    using SOCKET_TYPE = int;
+    static bool mdnsValidSocket (SOCKET_TYPE s) { return s >= 0; }
+    static void mdnsCloseSocket (SOCKET_TYPE s) { ::close (s); }
+    static void mdnsCleanupWinsock() {}
+#endif
+
+    SOCKET_TYPE mdnsCreateSocket()
+    {
+        SOCKET_TYPE fd = socket (AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (! mdnsValidSocket (fd)) return fd;
+        int reuse = 1;
+        setsockopt (fd, SOL_SOCKET, SO_REUSEADDR, (const char*) &reuse, (socklen_t) sizeof (reuse));
+        // Receive timeout so the loop checks the announce timer and the
+        // exit flag even when no packet arrives.
+    #ifdef _WIN32
+        DWORD timeoutMs = 100;
+        setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, (const char*) &timeoutMs, (socklen_t) sizeof (timeoutMs));
+    #else
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
+        setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
+    #endif
+        return fd;
+    }
+
+    bool mdnsBindAndJoin (SOCKET_TYPE fd)
+    {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl (INADDR_ANY);
+        addr.sin_port = htons (kMdnsPort);
+        if (bind (fd, (sockaddr*) &addr, (socklen_t) sizeof (addr)) != 0)
+            return false;
+        ip_mreq mreq{};
+        mreq.imr_multiaddr.s_addr = inet_addr ("224.0.0.251");
+        mreq.imr_interface.s_addr = htonl (INADDR_ANY);
+        if (setsockopt (fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*) &mreq, (socklen_t) sizeof (mreq)) != 0)
+            return false;
+        // Announcements go out with TTL 255, as mDNS requires.
+    #ifdef _WIN32
+        DWORD ttl = 255;
+        setsockopt (fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char*) &ttl, (socklen_t) sizeof (ttl));
+    #else
+        uint8_t ttl = 255;
+        setsockopt (fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof (ttl));
+    #endif
+        return true;
+    }
+
+    void sendAnnouncement (SOCKET_TYPE fd)
+    {
+        std::vector<uint8_t> packet;
+        mdnsBuildAnnouncement (owner.getLocalIPString(), owner.getServerPort(), packet);
+        sockaddr_in dest{};
+        dest.sin_family = AF_INET;
+        dest.sin_port = htons (kMdnsPort);
+        dest.sin_addr.s_addr = inet_addr ("224.0.0.251");
+        sendto (fd, (const char*) packet.data(), (int) packet.size(), 0,
+                (sockaddr*) &dest, (socklen_t) sizeof (dest));
+    }
+};
+
+bool PhonePlayProcessor::isMdnsRunning() const
+{
+    return mdns != nullptr && mdns->isRunning();
+}
+
+//==============================================================================
 PhonePlayProcessor::PhonePlayProcessor()
     : AudioProcessor (BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
                                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
@@ -871,10 +1275,17 @@ PhonePlayProcessor::PhonePlayProcessor()
 #endif
     server = std::make_unique<ServerThread> (*this);
     server->startThread();
+    mdns = std::make_unique<MdnsThread> (*this);
+    mdns->startThread();
 }
 
 PhonePlayProcessor::~PhonePlayProcessor()
 {
+    if (mdns != nullptr)
+    {
+        mdns->stopThread (2000);
+        mdns = nullptr;
+    }
     if (server != nullptr)
     {
         server->stopThread (2000);
@@ -908,7 +1319,7 @@ public:
     explicit PhonePlayEditor (PhonePlayProcessor& p)
         : juce::AudioProcessorEditor (p), processor (p)
     {
-        setSize (360, 260);
+        setSize (360, 400);
 
         playButton.setButtonText ("Play");
         playButton.setColour (juce::TextButton::buttonColourId, juce::Colour (0xFFFF7A1A));
@@ -917,9 +1328,20 @@ public:
         playButton.onClick = [this] { processor.setPlaying (! processor.isPlaying()); };
         addAndMakeVisible (playButton);
 
+        // QR code of the phone URL: scan it with the phone camera,
+        // the page opens. Zero typing.
+        addAndMakeVisible (qrImage);
+
         urlLabel.setJustificationType (juce::Justification::centred);
         urlLabel.setFont (juce::Font (16.0f));
         addAndMakeVisible (urlLabel);
+
+        // Typed fallback when mDNS is up: http://phoneplay.local.
+        // Hidden when mDNS is off (the raw IP URL above still works).
+        mdnsLabel.setJustificationType (juce::Justification::centred);
+        mdnsLabel.setFont (juce::Font (14.0f));
+        mdnsLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible (mdnsLabel);
 
         statusLabel.setJustificationType (juce::Justification::centred);
         statusLabel.setFont (juce::Font (14.0f));
@@ -938,18 +1360,24 @@ public:
 
     void resized() override
     {
-        playButton.setBounds (80, 20, 200, 70);
-        urlLabel.setBounds (10, 110, 340, 24);
-        statusLabel.setBounds (10, 140, 340, 22);
-        noteLabel.setBounds (10, 200, 340, 20);
+        playButton.setBounds (80, 16, 200, 64);
+        qrImage.setBounds (90, 92, 180, 180);
+        urlLabel.setBounds (10, 282, 340, 22);
+        mdnsLabel.setBounds (10, 306, 340, 20);
+        statusLabel.setBounds (10, 330, 340, 20);
+        noteLabel.setBounds (10, 366, 340, 18);
     }
 
 private:
     PhonePlayProcessor& processor;
     juce::TextButton playButton;
+    juce::ImageComponent qrImage;
     juce::Label urlLabel;
+    juce::Label mdnsLabel;
     juce::Label statusLabel;
     juce::Label noteLabel;
+    juce::String lastQrUrl;
+    int ticksSinceIpRefresh = 0;
 
     void timerCallback() override { refresh(); }
 
@@ -960,7 +1388,23 @@ private:
         playButton.setColour (juce::TextButton::buttonColourId,
                               playing ? juce::Colour (0xFFC0392B)
                                       : juce::Colour (0xFFFF7A1A));
-        urlLabel.setText (processor.getURL(), juce::dontSendNotification);
+        // Re-read the LAN IP every 5 seconds; the URL and QR follow
+        // if the PC gets a new address.
+        if (++ticksSinceIpRefresh >= 150)
+        {
+            ticksSinceIpRefresh = 0;
+            processor.refreshNetwork();
+        }
+        juce::String url = processor.getURL();
+        urlLabel.setText (url, juce::dontSendNotification);
+        if (url != lastQrUrl)
+        {
+            lastQrUrl = url;
+            qrImage.setImage (renderQrCode (url, 180));
+        }
+        mdnsLabel.setText (processor.isMdnsRunning() ? processor.getMdnsUrl()
+                                                      : juce::String(),
+                           juce::dontSendNotification);
         int clients = processor.getClientCount();
         juce::String status = (clients > 0)
             ? "Phone: connected (" + juce::String (clients) + ")"
