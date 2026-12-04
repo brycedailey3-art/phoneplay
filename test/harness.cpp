@@ -1,0 +1,566 @@
+// PhonePlay v3 harness: drives the processor in-process and proves the
+// audio path and the web server end to end.
+// Usage: phoneplay-test        -> audio + server tests (no display needed)
+//        phoneplay-test ui     -> editor render test (run under xvfb-run)
+//
+// The test client speaks raw HTTP over a StreamingSocket, so it checks
+// the phone page, the play/stop/status commands and the MP3 stream.
+
+#include "../PhonePlay.cpp"
+
+#include <cstdio>
+#include <cmath>
+#include <csignal>
+#include <cerrno>
+#include <string>
+#include <vector>
+#ifndef _WIN32
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <unistd.h>
+#endif
+
+static constexpr double kSr = 44100.0;
+static constexpr int kBlock = 512;
+
+static int failures = 0;
+
+static void check (bool ok, const char* name)
+{
+    std::printf ("[%s] %s\n", ok ? "PASS" : "FAIL", name);
+    if (! ok) ++failures;
+}
+
+static void pumpMessages (int ms)
+{
+    // The phone command path is thread-safe, so no message pump is
+    // needed; a plain sleep lets the connection thread apply the call.
+    juce::Thread::sleep (ms);
+}
+
+// A tiny raw HTTP client.
+struct TestClient
+{
+    std::unique_ptr<juce::StreamingSocket> socket;
+    // Bytes already read from the socket but not yet consumed. A read
+    // can pull bytes past the header blank line in the same TCP
+    // segment; they wait here for the next read.
+    std::vector<uint8_t> pending;
+
+    bool connectTo (const juce::String& host, int port)
+    {
+        socket = std::make_unique<juce::StreamingSocket>();
+        return socket->connect (host, port, 3000);
+    }
+
+    bool writeAll (const juce::String& s)
+    {
+        return socket->write (s.toRawUTF8(), (int) s.getNumBytesAsUTF8())
+               == (int) s.getNumBytesAsUTF8();
+    }
+
+    // Reads HTTP headers only, up to the blank line. Any bytes past the
+    // blank line (MP3 data in the same segment) stay in pending.
+    juce::String readHttpHeaders (int timeoutMs = 3000)
+    {
+        auto deadline = juce::Time::getCurrentTime() + juce::RelativeTime::milliseconds (timeoutMs);
+        char buf[1024];
+        while (juce::Time::getCurrentTime() < deadline)
+        {
+            if (! pending.empty())
+            {
+                juce::String all = juce::String::fromUTF8 (
+                    (const char*) pending.data(), (int) pending.size());
+                int idx = all.indexOf ("\r\n\r\n");
+                if (idx >= 0)
+                {
+                    juce::String headers = all.substring (0, idx + 4);
+                    size_t used = (size_t) idx + 4;
+                    pending.erase (pending.begin(), pending.begin() + (long) used);
+                    return headers;
+                }
+            }
+            int ready = socket->waitUntilReady (true, 50);
+            if (ready < 0) break;
+            if (ready == 0) continue;
+            int n = socket->read (buf, (int) sizeof (buf), false);
+            if (n <= 0) break;
+            pending.insert (pending.end(), buf, buf + n);
+        }
+        juce::String all;
+        if (! pending.empty())
+            all = juce::String::fromUTF8 ((const char*) pending.data(), (int) pending.size());
+        pending.clear();
+        return all;
+    }
+
+    // Reads until the socket closes or the deadline passes.
+    juce::String readAll (int timeoutMs = 3000)
+    {
+        juce::String out;
+        auto deadline = juce::Time::getCurrentTime() + juce::RelativeTime::milliseconds (timeoutMs);
+        char buf[4096];
+        while (juce::Time::getCurrentTime() < deadline)
+        {
+            int ready = socket->waitUntilReady (true, 50);
+            if (ready < 0) break;
+            if (ready == 0) continue;
+            int n = socket->read (buf, (int) sizeof (buf), false);
+            if (n <= 0) break;
+            out += juce::String (buf, n);
+        }
+        return out;
+    }
+
+    // Reads raw bytes until the deadline passes (the MP3 stream never
+    // closes on its own). Drains the pending buffer first, so bytes
+    // the header read pulled in are not lost.
+    void readBytes (std::vector<uint8_t>& out, int timeoutMs = 3000)
+    {
+        auto deadline = juce::Time::getCurrentTime() + juce::RelativeTime::milliseconds (timeoutMs);
+        uint8_t buf[8192];
+        while (juce::Time::getCurrentTime() < deadline)
+        {
+            if (! pending.empty())
+            {
+                out.insert (out.end(), pending.begin(), pending.end());
+                pending.clear();
+                continue;
+            }
+            int ready = socket->waitUntilReady (true, 50);
+            if (ready < 0) break;
+            if (ready == 0) continue;
+            int n = socket->read (buf, (int) sizeof (buf), false);
+            if (n <= 0) break;
+            out.insert (out.end(), buf, buf + n);
+        }
+    }
+};
+
+static void fillSine (juce::AudioBuffer<float>& buf, double& phase)
+{
+    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        for (int i = 0; i < buf.getNumSamples(); ++i)
+        {
+            buf.setSample (ch, i, (float) (0.5 * std::sin (phase)));
+            phase += 2.0 * juce::MathConstants<double>::pi * 440.0 / kSr;
+        }
+}
+
+static float peakOf (const juce::AudioBuffer<float>& buf)
+{
+    float peak = 0.0f;
+    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        for (int i = 0; i < buf.getNumSamples(); ++i)
+            peak = juce::jmax (peak, std::abs (buf.getSample (ch, i)));
+    return peak;
+}
+
+static bool waitForPlaying (PhonePlayProcessor& proc, bool want, int timeoutMs = 2000)
+{
+    auto deadline = juce::Time::getCurrentTime() + juce::RelativeTime::milliseconds (timeoutMs);
+    while (juce::Time::getCurrentTime() < deadline)
+    {
+        if (proc.isPlaying() == want) return true;
+        pumpMessages (10);
+    }
+    return proc.isPlaying() == want;
+}
+
+#ifndef _WIN32
+// Build an mDNS query packet for one question (in memory, no socket).
+static std::vector<uint8_t> mdnsBuildQueryPacket (const std::string& name, uint16_t qtype)
+{
+    std::vector<uint8_t> q;
+    mdnsAppendU16 (q, 0);
+    mdnsAppendU16 (q, 0);
+    mdnsAppendU16 (q, 1);
+    mdnsAppendU16 (q, 0);
+    mdnsAppendU16 (q, 0);
+    mdnsAppendU16 (q, 0);
+    mdnsAppendName (q, name);
+    mdnsAppendU16 (q, qtype);
+    mdnsAppendU16 (q, 1);
+    return q;
+}
+
+// Send one mDNS query (unicast to the responder) and read the reply.
+// Returns 1 on a reply, 0 when the sandbox blocks UDP sends (EPERM),
+// -1 on any other failure.
+static int mdnsQuery (const std::string& name, uint16_t qtype, std::vector<uint8_t>& response)
+{
+    int s = socket (AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) return -1;
+    timeval tv{ 1, 0 };
+    setsockopt (s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
+    auto q = mdnsBuildQueryPacket (name, qtype);
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons (5353);
+    dest.sin_addr.s_addr = inet_addr ("127.0.0.1");
+    if (sendto (s, q.data(), q.size(), 0, (sockaddr*) &dest, sizeof (dest)) < 0)
+    {
+        int err = errno;
+        ::close (s);
+        return (err == EPERM || err == EACCES) ? 0 : -1;
+    }
+    uint8_t buf[1500];
+    int n = (int) recvfrom (s, buf, sizeof (buf), 0, nullptr, nullptr);
+    ::close (s);
+    if (n <= 0) return -1;
+    response.assign (buf, buf + n);
+    return 1;
+}
+
+// The A record IP for phoneplay.local in a response packet, or "".
+static std::string mdnsFindARecord (const uint8_t* data, int len)
+{
+    if (len < 12) return "";
+    uint16_t an = mdnsReadU16 (data, 6);
+    uint16_t qd = mdnsReadU16 (data, 4);
+    int offset = 12;
+    for (int i = 0; i < qd; ++i)
+    {
+        std::string name;
+        if (! mdnsReadName (data, len, offset, name)) return "";
+        offset += 4;
+    }
+    for (int i = 0; i < an; ++i)
+    {
+        std::string name;
+        if (! mdnsReadName (data, len, offset, name)) return "";
+        if (offset + 10 > len) return "";
+        uint16_t type = mdnsReadU16 (data, offset);
+        uint16_t rdlen = mdnsReadU16 (data, offset + 8);
+        offset += 10;
+        if (offset + rdlen > len) return "";
+        if (type == 1 && rdlen == 4 && mdnsLower (name) == "phoneplay.local")
+        {
+            char buf[64];
+            std::snprintf (buf, sizeof (buf), "%u.%u.%u.%u",
+                           data[offset], data[offset + 1], data[offset + 2], data[offset + 3]);
+            return buf;
+        }
+        offset += rdlen;
+    }
+    return "";
+}
+#endif
+
+int main (int argc, char** argv)
+{
+#ifndef _WIN32
+    // Same SIGPIPE hazard as the plugin: a write to a closed socket
+    // must fail, not kill the test.
+    std::signal (SIGPIPE, SIG_IGN);
+#endif
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    bool uiMode = (argc > 1 && std::string (argv[1]) == "ui");
+
+    PhonePlayProcessor proc;
+    proc.prepareToPlay (kSr, kBlock);
+
+    if (uiMode)
+    {
+        // Editor render test: paint the editor to an offscreen image
+        // (no desktop window, so no X11 interaction) and save the proof.
+        std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+        check (ed != nullptr, "ui: editor exists");
+        check (ed->getWidth() == 360 && ed->getHeight() == 400, "ui: editor 360x400");
+        juce::Image img (juce::Image::RGB, ed->getWidth(), ed->getHeight(), true);
+        {
+            juce::Graphics g (img);
+            ed->paintEntireComponent (g, false);
+        }
+        // QR code: the URL encodes to a valid QR (finder patterns
+        // present), and the rendered editor shows the black modules.
+        {
+            qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText (
+                proc.getURL().toRawUTF8(), qrcodegen::QrCode::Ecc::MEDIUM);
+            int size = qr.getSize();
+            check (size >= 21 && size <= 45, "qr: URL encodes to a QR code");
+            auto finderOk = [&] (int ox, int oy)
+            {
+                for (int y = 0; y < 7; ++y)
+                    for (int x = 0; x < 7; ++x)
+                    {
+                        bool edge = (x == 0 || x == 6 || y == 0 || y == 6);
+                        bool centre = (x >= 2 && x <= 4 && y >= 2 && y <= 4);
+                        if (qr.getModule (ox + x, oy + y) != (edge || centre)) return false;
+                    }
+                return true;
+            };
+            check (finderOk (0, 0) && finderOk (size - 7, 0) && finderOk (0, size - 7),
+                   "qr: finder patterns are correct");
+            int black = 0;
+            for (int y = 104; y < 274; ++y)
+                for (int x = 95; x < 265; ++x)
+                    if (img.getPixelAt (x, y) == juce::Colours::black) ++black;
+            check (black > 2000, "qr: the QR code paints in the editor");
+            std::printf ("qr: %dx%d modules, black pixels in the QR area %d\n", size, size, black);
+        }
+        // Version label: the top strip must carry the "PhonePlay v3"
+        // text, so the loaded build is readable at a glance.
+        {
+            juce::Colour bg = img.getPixelAt (0, 0);
+            int labelPixels = 0;
+            for (int y = 4; y < 34; ++y)
+                for (int x = 0; x < img.getWidth(); ++x)
+                    if (img.getPixelAt (x, y) != bg) ++labelPixels;
+            std::printf ("ui: version label pixels %d\n", labelPixels);
+            check (labelPixels > 50, "ui: the PhonePlay v3 label paints");
+        }
+        // mDNS: the responder must be up so the .local name resolves.
+        for (int i = 0; i < 20 && ! proc.isMdnsRunning(); ++i)
+            juce::Thread::sleep (100);
+        check (proc.isMdnsRunning(), "mdns: responder is running");
+        std::printf ("mdns: %s\n", proc.getMdnsUrl().toRawUTF8());
+        juce::Colour bg = img.getPixelAt (0, 0);
+        int nonBg = 0;
+        int orange = 0;
+        for (int y = 0; y < img.getHeight(); ++y)
+            for (int x = 0; x < img.getWidth(); ++x)
+            {
+                auto px = img.getPixelAt (x, y);
+                if (px != bg) ++nonBg;
+                // Orange range (the LookAndFeel gradients the button
+                // colour, so the exact set colour rarely appears).
+                if (px.getRed() > 200 && px.getGreen() > 80 && px.getGreen() < 180
+                    && px.getBlue() < 80)
+                    ++orange;
+            }
+        std::printf ("ui: %dx%d, non-background pixels %d, orange pixels %d\n",
+                     img.getWidth(), img.getHeight(), nonBg, orange);
+        check (nonBg > 1000, "ui: editor renders the button and labels");
+        check (orange > 1000, "ui: the big Play button paints orange");
+        juce::File out ("/home/hatch/workspace/phoneplay/test/proof-ui-v3.png");
+        juce::PNGImageFormat png;
+        if (auto stream = out.createOutputStream())
+            png.writeImageToStream (img, *stream);
+        std::printf ("ui: URL shown = %s\n", proc.getURL().toRawUTF8());
+        std::printf ("failures: %d\n", failures);
+        return failures == 0 ? 0 : 1;
+    }
+
+    int port = -1;
+    for (int i = 0; i < 30 && (port < 8080 || port > 8090); ++i)
+    {
+        port = proc.getServerPort();
+        if (port < 8080 || port > 8090)
+            juce::Thread::sleep (100);
+    }
+    std::printf ("server: bound port = %d\n", port);
+    check (port >= 8080 && port <= 8090, "server: bound a port in 8080-8090");
+    juce::String url = proc.getURL();
+    check (url.startsWith ("http://") && url.contains (":" + juce::String (port)),
+           "server: URL shows the bound port");
+    check (proc.getClientCount() == 0, "server: no clients at start");
+
+    //--- mDNS: phoneplay.local resolves to the PC --------------------------
+    {
+        for (int i = 0; i < 20 && ! proc.isMdnsRunning(); ++i)
+            juce::Thread::sleep (100);
+        check (proc.isMdnsRunning(), "mdns: responder is running");
+        // Packet logic, proven in-process (no socket): the response
+        // builder turns a query packet into the right records.
+        {
+            auto q = mdnsBuildQueryPacket ("phoneplay.local", 1);
+            std::vector<uint8_t> resp;
+            check (mdnsBuildResponse (q.data(), (int) q.size(), proc.getLocalIPString(),
+                                      proc.getServerPort(), resp),
+                   "mdns: A query builds a response");
+            std::string ip = mdnsFindARecord (resp.data(), (int) resp.size());
+            std::printf ("mdns: A record for phoneplay.local = %s (want %s)\n",
+                         ip.c_str(), proc.getLocalIPString().c_str());
+            check (! ip.empty() && ip == proc.getLocalIPString(),
+                   "mdns: A record holds the PC's LAN IP");
+            auto qPtr = mdnsBuildQueryPacket ("_http._tcp.local", 12);
+            std::vector<uint8_t> respPtr;
+            check (mdnsBuildResponse (qPtr.data(), (int) qPtr.size(), proc.getLocalIPString(),
+                                      proc.getServerPort(), respPtr),
+                   "mdns: PTR query builds a response");
+            std::string ptrStr ((const char*) respPtr.data(), respPtr.size());
+            check (ptrStr.find ("PhonePlay") != std::string::npos,
+                   "mdns: PTR reply names the PhonePlay service");
+            std::vector<uint8_t> ann;
+            mdnsBuildAnnouncement (proc.getLocalIPString(), proc.getServerPort(), ann);
+            check (mdnsReadU16 (ann.data(), 6) == 4,
+                   "mdns: announcement carries 4 records (PTR+SRV+TXT+A)");
+        }
+        // Wire test, best effort: this sandbox blocks all UDP sends
+        // (EPERM), so a blocked send skips the wire check, it is not
+        // a failure. On a real PC the query goes through.
+        if (proc.isMdnsRunning())
+        {
+            std::vector<uint8_t> resp;
+            int wire = mdnsQuery ("phoneplay.local", 1, resp);
+            if (wire == 0)
+            {
+                std::printf ("mdns: UDP sends blocked in this sandbox — wire test skipped\n");
+            }
+            else
+            {
+                check (wire == 1, "mdns: A query over the wire gets a reply");
+                if (wire == 1)
+                    check (mdnsFindARecord (resp.data(), (int) resp.size())
+                               == proc.getLocalIPString(),
+                           "mdns: wire reply holds the PC's LAN IP");
+            }
+        }
+    }
+
+    //--- Audio: pass-through is bit-exact when not playing ------------------
+    {
+        juce::AudioBuffer<float> buf (2, kBlock);
+        double phase = 0.0;
+        fillSine (buf, phase);
+        juce::AudioBuffer<float> copy (buf);
+        juce::MidiBuffer midi;
+        proc.processBlock (buf, midi);
+        bool exact = true;
+        for (int ch = 0; ch < 2 && exact; ++ch)
+            for (int i = 0; i < kBlock; ++i)
+                if (buf.getSample (ch, i) != copy.getSample (ch, i)) exact = false;
+        check (exact, "audio: pass-through bit-exact when stopped");
+        check (peakOf (buf) > 0.4f, "audio: pass-through carries the sine");
+    }
+
+    //--- HTTP: the phone page -------------------------------------------------
+    {
+        TestClient http;
+        check (http.connectTo ("127.0.0.1", port), "http: connect to the server");
+        check (http.writeAll ("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+               "http: send GET /");
+        juce::String page = http.readAll();
+        check (page.contains ("200 OK"), "http: GET / returns 200");
+        check (page.contains ("PhonePlay v3"), "http: page holds the PhonePlay v3 title");
+        check (page.contains ("id=\"playBtn\""), "http: page holds the Play button");
+        check (page.contains ("<audio"), "http: page holds the audio element");
+        check (page.contains ("/stream.mp3"), "http: page points at the MP3 stream");
+        check (! page.contains ("WebSocket"), "http: page holds no WebSocket client");
+    }
+
+    //--- Status: the phone page polls this --------------------------------
+    {
+        TestClient st;
+        check (st.connectTo ("127.0.0.1", port), "status: connect to the server");
+        check (st.writeAll ("GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+               "status: send GET /status");
+        juce::String resp = st.readAll();
+        check (resp.contains ("200 OK"), "status: GET /status returns 200");
+        check (resp.contains ("\"version\":\"v3\""), "status: body names v3");
+        check (resp.contains ("\"playing\":false"), "status: body says stopped");
+        check (resp.contains ("\"transport\""), "status: body carries the transport state");
+    }
+
+    //--- Play from the phone (plain HTTP, no WebSocket) --------------------
+    {
+        TestClient cmd;
+        check (cmd.connectTo ("127.0.0.1", port), "cmd: connect to the server");
+        check (cmd.writeAll ("GET /play HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+               "cmd: send GET /play");
+        juce::String resp = cmd.readAll();
+        check (resp.contains ("200 OK"), "cmd: GET /play returns 200");
+        check (waitForPlaying (proc, true), "cmd: play flips the plugin to playing");
+    }
+
+    //--- MP3 stream: headers, frames, real audio ---------------------------
+    {
+        TestClient mp3;
+        check (mp3.connectTo ("127.0.0.1", port), "mp3: connect to the server");
+        check (mp3.writeAll ("GET /stream.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+               "mp3: send GET /stream.mp3");
+        juce::String headers = mp3.readHttpHeaders (3000);
+        check (headers.contains ("200 OK"), "mp3: stream returns 200");
+        check (headers.contains ("audio/mpeg"), "mp3: content type is audio/mpeg");
+        check (proc.getClientCount() == 1, "mp3: one phone client counted");
+
+        // Drive ~1.4 s of sine through the plugin while the encoder runs,
+        // then read the stream for up to 4 s.
+        {
+            juce::AudioBuffer<float> buf (2, kBlock);
+            juce::MidiBuffer midi;
+            double phase = 0.0;
+            bool muted = true;
+            for (int b = 0; b < 120; ++b)
+            {
+                fillSine (buf, phase);
+                proc.processBlock (buf, midi);
+                if (peakOf (buf) > 0.001f) muted = false;
+            }
+            check (muted, "audio: output silent while playing (PC muted)");
+        }
+        std::vector<uint8_t> bytes;
+        mp3.readBytes (bytes, 4000);
+        std::printf ("mp3: read %d bytes from the stream\n", (int) bytes.size());
+        check (bytes.size() > 5000, "mp3: stream delivers bytes while playing");
+
+        // Walk the MP3 frames: sync, MPEG-1 Layer III, 44100 Hz, 128 kbps.
+        // Scan for the first frame start so a stray leading byte cannot
+        // fail the walk.
+        auto frameAt = [&] (size_t p, int& frameLen)
+        {
+            if (p + 4 > bytes.size()) return false;
+            if (bytes[p] != 0xFF || (bytes[p + 1] & 0xE0) != 0xE0) return false;
+            int version = (bytes[p + 1] >> 3) & 0x3;
+            int layer = (bytes[p + 1] >> 1) & 0x3;
+            int bitrateIdx = (bytes[p + 2] >> 4) & 0xF;
+            int srIdx = (bytes[p + 2] >> 2) & 0x3;
+            int padding = (bytes[p + 2] >> 1) & 0x1;
+            if (version != 3 || layer != 1 || bitrateIdx != 9 || srIdx != 0) return false;
+            frameLen = 144 * 128000 / 44100 + padding;
+            return true;
+        };
+        size_t pos = 0;
+        int firstLen = 0;
+        while (pos + 4 <= bytes.size() && ! frameAt (pos, firstLen))
+            ++pos;
+        int frames = 0;
+        while (pos + 4 <= bytes.size())
+        {
+            int frameLen = 0;
+            if (! frameAt (pos, frameLen)) break;
+            if (pos + (size_t) frameLen > bytes.size()) break;
+            ++frames;
+            pos += (size_t) frameLen;
+        }
+        std::printf ("mp3: %d valid frames parsed\n", frames);
+        check (frames >= 10, "mp3: frames parse as MPEG-1 Layer III 44100 Hz 128 kbps");
+
+        // Save the stream for the ffmpeg decode check (run after the test).
+        juce::File out ("/tmp/phoneplay-stream.mp3");
+        if (auto stream = out.createOutputStream())
+            stream->write (bytes.data(), bytes.size());
+        std::printf ("mp3: stream saved to /tmp/phoneplay-stream.mp3\n");
+    }
+
+    //--- Stop from the phone ------------------------------------------------
+    {
+        TestClient cmd;
+        check (cmd.connectTo ("127.0.0.1", port), "cmd: connect to the server");
+        check (cmd.writeAll ("GET /stop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+               "cmd: send GET /stop");
+        juce::String resp = cmd.readAll();
+        check (resp.contains ("200 OK"), "cmd: GET /stop returns 200");
+        check (waitForPlaying (proc, false), "cmd: stop flips the plugin to stopped");
+    }
+
+    // Pass-through again after stop.
+    {
+        juce::AudioBuffer<float> buf (2, kBlock);
+        double phase = 0.0;
+        fillSine (buf, phase);
+        juce::AudioBuffer<float> copy (buf);
+        juce::MidiBuffer midi;
+        proc.processBlock (buf, midi);
+        bool exact = true;
+        for (int ch = 0; ch < 2 && exact; ++ch)
+            for (int i = 0; i < kBlock; ++i)
+                if (buf.getSample (ch, i) != copy.getSample (ch, i)) exact = false;
+        check (exact, "audio: pass-through bit-exact again after stop");
+    }
+
+    std::printf ("failures: %d\n", failures);
+    return failures == 0 ? 0 : 1;
+}
