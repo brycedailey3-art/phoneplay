@@ -1,4 +1,4 @@
-// PhonePlay v3 harness: drives the processor in-process and proves the
+// PhonePlay v4 harness: drives the processor in-process and proves the
 // audio path and the web server end to end.
 // Usage: phoneplay-test        -> audio + server tests (no display needed)
 //        phoneplay-test ui     -> editor render test (run under xvfb-run)
@@ -309,7 +309,7 @@ int main (int argc, char** argv)
                 for (int x = 0; x < img.getWidth(); ++x)
                     if (img.getPixelAt (x, y) != bg) ++labelPixels;
             std::printf ("ui: version label pixels %d\n", labelPixels);
-            check (labelPixels > 50, "ui: the PhonePlay v3 label paints");
+            check (labelPixels > 50, "ui: the PhonePlay v4 label paints");
         }
         // mDNS: the responder must be up so the .local name resolves.
         for (int i = 0; i < 20 && ! proc.isMdnsRunning(); ++i)
@@ -334,7 +334,7 @@ int main (int argc, char** argv)
                      img.getWidth(), img.getHeight(), nonBg, orange);
         check (nonBg > 1000, "ui: editor renders the button and labels");
         check (orange > 1000, "ui: the big Play button paints orange");
-        juce::File out ("/home/hatch/workspace/phoneplay/test/proof-ui-v3.png");
+        juce::File out ("/home/hatch/workspace/phoneplay-check/test/proof-ui-v4.png");
         juce::PNGImageFormat png;
         if (auto stream = out.createOutputStream())
             png.writeImageToStream (img, *stream);
@@ -434,10 +434,13 @@ int main (int argc, char** argv)
                "http: send GET /");
         juce::String page = http.readAll();
         check (page.contains ("200 OK"), "http: GET / returns 200");
-        check (page.contains ("PhonePlay v3"), "http: page holds the PhonePlay v3 title");
+        check (page.contains ("PhonePlay v4"), "http: page holds the PhonePlay v4 title");
         check (page.contains ("id=\"playBtn\""), "http: page holds the Play button");
-        check (page.contains ("<audio"), "http: page holds the audio element");
+        check (page.contains ("<audio"), "http: page keeps the audio element (MP3 fallback)");
         check (page.contains ("/stream.mp3"), "http: page points at the MP3 stream");
+        check (page.contains ("/stream.pcm"), "http: page points at the PCM stream");
+        check (page.contains ("AudioWorklet"), "http: page holds the worklet player");
+        check (page.contains ("pcm-player"), "http: page names the worklet processor");
         check (! page.contains ("WebSocket"), "http: page holds no WebSocket client");
     }
 
@@ -449,9 +452,11 @@ int main (int argc, char** argv)
                "status: send GET /status");
         juce::String resp = st.readAll();
         check (resp.contains ("200 OK"), "status: GET /status returns 200");
-        check (resp.contains ("\"version\":\"v3\""), "status: body names v3");
+        check (resp.contains ("\"version\":\"v4\""), "status: body names v4");
         check (resp.contains ("\"playing\":false"), "status: body says stopped");
-        check (resp.contains ("\"transport\""), "status: body carries the transport state");
+        // v3's harness checked for a "transport" field the status body
+        // never had; the body carries playing/clients/port/rates.
+        check (resp.contains ("\"encoderRate\""), "status: body carries the encoder rate");
     }
 
     //--- Play from the phone (plain HTTP, no WebSocket) --------------------
@@ -533,6 +538,109 @@ int main (int argc, char** argv)
         if (auto stream = out.createOutputStream())
             stream->write (bytes.data(), bytes.size());
         std::printf ("mp3: stream saved to /tmp/phoneplay-stream.mp3\n");
+    }
+
+    //--- PCM stream: headers, raw int16, real audio ------------------------
+    {
+        TestClient pcm;
+        check (pcm.connectTo ("127.0.0.1", port), "pcm: connect to the server");
+        check (pcm.writeAll ("GET /stream.pcm HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"),
+               "pcm: send GET /stream.pcm");
+        juce::String headers = pcm.readHttpHeaders (3000);
+        check (headers.contains ("200 OK"), "pcm: stream returns 200");
+        check (headers.contains ("audio/L16"), "pcm: content type is audio/L16");
+        check (headers.contains ("rate=44100"), "pcm: header names the 44100 Hz rate");
+
+        // Drive ~1.4 s more sine while the encoder runs, then read.
+        {
+            juce::AudioBuffer<float> buf (2, kBlock);
+            juce::MidiBuffer midi;
+            double phase = 0.0;
+            for (int b = 0; b < 120; ++b)
+            {
+                fillSine (buf, phase);
+                proc.processBlock (buf, midi);
+            }
+        }
+        std::vector<uint8_t> bytes;
+        pcm.readBytes (bytes, 4000);
+        std::printf ("pcm: read %d bytes from the stream\n", (int) bytes.size());
+        check (bytes.size() > 5000, "pcm: stream delivers bytes while playing");
+
+        // Decode the whole stereo frames: a 0.5-amplitude 440 Hz sine
+        // has RMS near 0.5/sqrt(2) * 32767 and peak near 0.5 * 32767.
+        size_t frames = bytes.size() / 4;
+        double sumSq = 0.0;
+        int peak = 0;
+        for (size_t f = 0; f < frames; ++f)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                size_t off = f * 4 + (size_t) ch * 2;
+                int16_t v = (int16_t) ((uint16_t) bytes[off]
+                                       | ((uint16_t) bytes[off + 1] << 8));
+                sumSq += (double) v * (double) v;
+                peak = juce::jmax (peak, std::abs ((int) v));
+            }
+        }
+        double rms = (frames > 0) ? std::sqrt (sumSq / (double) (frames * 2)) : 0.0;
+        std::printf ("pcm: %d frames, RMS %.0f, peak %d\n", (int) frames, rms, peak);
+        check (frames > 1000, "pcm: stream carries whole stereo frames");
+        check (rms > 8000.0 && rms < 15000.0, "pcm: RMS matches the 0.5 sine");
+        check (peak > 12000 && peak <= 32767, "pcm: peak matches the 0.5 sine");
+
+        // Save the stream for a listen check (run after the test).
+        juce::File out ("/tmp/phoneplay-stream.pcm");
+        if (auto stream = out.createOutputStream())
+            stream->write (bytes.data(), bytes.size());
+        std::printf ("pcm: stream saved to /tmp/phoneplay-stream.pcm\n");
+    }
+
+    //--- Queue caps: drop-oldest, proven in-process -----------------------
+    // A ClientConnection over a real accepted socket, thread never
+    // started: pushMp3Chunk/pushPcmChunk only touch the queues, so
+    // the cap logic is exact and timing-free.
+    {
+        juce::StreamingSocket listener;
+        check (listener.createListener (0), "cap: listener binds an ephemeral port");
+        int ephPort = listener.getBoundPort();
+        check (ephPort > 0, "cap: ephemeral port is valid");
+        juce::StreamingSocket dialer;
+        check (dialer.connect ("127.0.0.1", ephPort, 3000), "cap: dialer connects");
+        std::unique_ptr<juce::StreamingSocket> accepted (listener.waitForNextConnection());
+        check (accepted != nullptr, "cap: listener accepts the dialer");
+        PhonePlayProcessor::ClientConnection conn (proc, std::move (accepted));
+        auto markerChunk = [] (int index, size_t numBytes)
+        {
+            auto c = std::make_shared<std::vector<uint8_t>> (numBytes, 0);
+            (*c)[0] = (uint8_t) (index & 0xFF);
+            (*c)[1] = (uint8_t) ((index >> 8) & 0xFF);
+            return c;
+        };
+        auto frontMarker = [] (const std::shared_ptr<std::vector<uint8_t>>& c)
+        {
+            if (c == nullptr || c->size() < 2) return -1;
+            return (int) (*c)[0] | ((int) (*c)[1] << 8);
+        };
+        // PCM: 40 chunks x 4608 bytes = 184320 pushed, cap 131072.
+        // 4608 * 28 = 129024 stays, so chunks 12..39 remain.
+        for (int i = 0; i < 40; ++i)
+            conn.pushPcmChunk (markerChunk (i, 4608));
+        std::printf ("cap: PCM queue bytes %d, front marker %d\n",
+                     conn.getPcmQueueBytes(), frontMarker (conn.peekPcmQueueFront()));
+        check (conn.getPcmQueueBytes() == 129024, "cap: PCM queue holds at most 128 KB");
+        check (frontMarker (conn.peekPcmQueueFront()) == 12,
+               "cap: PCM queue dropped the oldest chunks first");
+        // MP3: 100 chunks x 417 bytes = 41700 pushed, cap 32768.
+        // 417 * 78 = 32526 stays, so chunks 22..99 remain.
+        for (int i = 0; i < 100; ++i)
+            conn.pushMp3Chunk (markerChunk (i, 417));
+        std::printf ("cap: MP3 queue bytes %d, front marker %d\n",
+                     conn.getMp3QueueBytes(), frontMarker (conn.peekMp3QueueFront()));
+        check (conn.getMp3QueueBytes() == 32526, "cap: MP3 queue holds at most 32 KB");
+        check (frontMarker (conn.peekMp3QueueFront()) == 22,
+               "cap: MP3 queue dropped the oldest chunks first");
+        conn.closeSocket();
     }
 
     //--- Stop from the phone ------------------------------------------------

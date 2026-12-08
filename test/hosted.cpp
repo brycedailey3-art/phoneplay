@@ -31,7 +31,7 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI juceInit;
     if (argc < 2)
     {
-        std::printf ("usage: phoneplay-hosted <path to PhonePlay v1.vst3>\n");
+        std::printf ("usage: phoneplay-hosted <path to PhonePlay v4.vst3>\n");
         return 2;
     }
 
@@ -44,8 +44,8 @@ int main (int argc, char** argv)
         std::printf ("failures: %d\n", failures);
         return 1;
     }
-    check (descriptions[0]->name == "PhonePlay v3", "hosted: name is PhonePlay v3");
-    check (descriptions[0]->version == "3.0.0", "hosted: version is 3.0.0");
+    check (descriptions[0]->name == "PhonePlay v4", "hosted: name is PhonePlay v4");
+    check (descriptions[0]->version == "4.0.0", "hosted: version is 4.0.0");
 
     juce::String error;
     std::unique_ptr<juce::AudioPluginInstance> instance (
@@ -88,7 +88,7 @@ int main (int argc, char** argv)
             if (n <= 0) break;
             resp += juce::String (buf, n);
         }
-        if (resp.contains ("200 OK") && resp.contains ("PhonePlay v3"))
+        if (resp.contains ("200 OK") && resp.contains ("PhonePlay v4"))
         {
             pageOk = true;
             std::printf ("hosted: phone page served on port %d\n", port);
