@@ -1,0 +1,36 @@
+name: Package PhonePlay v4 Release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build workflow run ID to package'
+        required: true
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: PhonePlay-windows-latest
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: pkg
+      - name: Build release zip
+        run: |
+          ls -R pkg
+          mkdir -p "PhonePlay v4.vst3"
+          cp -r pkg/Contents "PhonePlay v4.vst3/"
+          zip -r phoneplay-v4.zip "PhonePlay v4.vst3" "Install PhonePlay.bat"
+          ls -l phoneplay-v4.zip
+          sha256sum phoneplay-v4.zip
+          unzip -l phoneplay-v4.zip
+      - name: Create release v4
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v4 --yes --cleanup-tag || true
+          gh release create v4 phoneplay-v4.zip --title "PhonePlay v4" --notes "PhonePlay v4: raw PCM stream with worklet player (lower delay), MP3 fallback, smaller stream queues."
