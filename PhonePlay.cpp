@@ -1,4 +1,4 @@
-// PhonePlay v3 by j5002 — VST3 effect, Windows 64-bit.
+// PhonePlay v4 by j5002 — VST3 effect, Windows 64-bit.
 // One big Play/Stop button, last on the Studio One master/main bus.
 // The plugin runs a small web server on the local network (port 8080).
 // Open the shown URL on a phone (same Wi-Fi, no app install) and the
@@ -6,23 +6,26 @@
 // Reaching the page is trivial: scan the QR code in the plugin UI
 // (zero typing), or type http://phoneplay.local (mDNS), or use the
 // raw IP URL shown under the QR code.
-// Play: start serving the MP3 stream and mute the plugin output (PC
-// speakers go silent). The stereo mix goes to the phone as plain MP3
-// over HTTP (/stream.mp3). The phone plays it with a normal <audio>
-// element — no WebSocket, no PCM queue, no AudioWorklet. Stop: stop
-// the stream and unmute the plugin output (audio returns to the PC).
+// Play: start serving the stream and mute the plugin output (PC
+// speakers go silent). The stereo mix goes to the phone as raw PCM
+// over HTTP (/stream.pcm) and the phone plays it through a small
+// AudioWorklet ring buffer — about 0.2-0.5 s of delay instead of the
+// seconds the old <audio> tag buffered. If the worklet path fails,
+// the page falls back to plain MP3 over HTTP (/stream.mp3) played
+// with a normal <audio> element. Stop: stop the stream and unmute
+// the plugin output (audio returns to the PC).
 // The phone only listens: it never starts or stops Studio One.
 // Press play in Studio One to hear the mix on the phone.
-// The MP3 encoder is Shine 3.1.1 (fixed-point, vendored in shine/),
-// running at 44.1 or 48 kHz, 128 kbps stereo. The host may run at
-// 44.1/48/88.2/96/176.4/192 kHz (or 32 kHz): integer decimation by
-// averaging covers the common rates, anything else falls back to a
-// linear resample to 44.1 kHz.
-// Limits (by design): same Wi-Fi network only; the stream takes a
-// few seconds to start on the phone (buffering — fine for listening
-// to a mix, not for live playing or recording). The plugin only
-// switches the stream and the PC mute — Studio One itself is
-// started and stopped by hand.
+// The MP3 fallback encoder is Shine 3.1.1 (fixed-point, vendored in
+// shine/), running at 44.1 or 48 kHz, 128 kbps stereo. The host may
+// run at 44.1/48/88.2/96/176.4/192 kHz (or 32 kHz): integer
+// decimation by averaging covers the common rates, anything else
+// falls back to a linear resample to 44.1 kHz. The PCM stream uses
+// the same converted samples, at the same rate, with no encoder.
+// Limits (by design): same Wi-Fi network only; the PCM path holds
+// about 0.2-0.5 s of delay (fine for listening to a mix, not for
+// live playing or recording). The plugin only switches the stream
+// and the PC mute — Studio One itself is started and stopped by hand.
 // Winsock first: windows.h pulls in the old winsock.h (v1) unless
 // winsock2.h is already included, and ws2tcpip.h needs the winsock2
 // types (ip_mreq, inet_ntop, IP_MSFILTER). JUCE also includes
@@ -362,9 +365,10 @@ namespace
 
 //==============================================================================
 // The phone page. One file, no app install: open the URL, tap Play.
-// Audio comes as plain MP3 over HTTP (/stream.mp3) and plays in a
-// normal <audio> element — the path every phone browser already
-// knows, with a few seconds of buffering on load. Play/Stop and the
+// Audio comes as raw PCM over HTTP (/stream.pcm) and plays through a
+// small AudioWorklet ring buffer (about 0.2-0.5 s of delay). If the
+// worklet path fails, the page falls back to plain MP3 over HTTP
+// (/stream.mp3) in a normal <audio> element. Play/Stop and the
 // status go over tiny HTTP calls (/play, /stop, /status).
 namespace
 {
@@ -373,7 +377,7 @@ namespace
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>PhonePlay v3</title>
+<title>PhonePlay v4</title>
 <style>
   body { margin: 0; background: #111; color: #eee; font-family: sans-serif; text-align: center; }
   h1 { font-size: 28px; margin: 28px 0 4px; }
@@ -388,7 +392,7 @@ namespace
 </head>
 <body>
 <h1>PhonePlay</h1>
-<div id="version">v3</div>
+<div id="version">v4</div>
 <div id="status">Connecting...</div>
 <button id="playBtn">Play</button>
 <div id="hint">Press play in Studio One to hear the mix here.</div>
@@ -401,6 +405,9 @@ var streamEl = document.getElementById('stream');
 var btn = document.getElementById('playBtn');
 var playing = false;
 var fadeTimer = null;
+var mode = 'mp3';    // live path: 'pcm' or 'mp3'
+var srcRate = 44100; // PCM rate, from /status
+var triedPcm = false; // one PCM attempt per tap
 
 function setStatus (t) { statusEl.textContent = t; }
 
@@ -425,28 +432,188 @@ function cmd (path) {
   fetch(path, { cache: 'no-store' }).catch(function () {});
 }
 
+//--- PCM path: raw int16 stereo over fetch, played by a worklet --------
+// The worklet holds a small ring buffer (2 s max) and resamples the
+// plugin rate to the AudioContext rate with linear interpolation.
+// It drops the oldest samples when the ring fills and snaps to the
+// live edge after an underrun or a backlog, so delay stays low.
+var workletSrc = `class PcmPlayer extends AudioWorkletProcessor {
+  constructor () {
+    super();
+    this.capFrames = 96000;
+    this.buf = new Float32Array(this.capFrames * 2);
+    this.w = 0;
+    this.r = 0;
+    this.srcRate = 44100;
+    this.dstRate = 48000;
+    this.port.onmessage = (e) => {
+      var m = e.data;
+      if (m.type === 'rate') { this.srcRate = m.srcRate; this.dstRate = m.dstRate; }
+      else if (m.type === 'data') { this.push(m.buf); }
+      else if (m.type === 'reset') { this.w = 0; this.r = 0; }
+    };
+  }
+  push (ab) {
+    var s = new Int16Array(ab);
+    var frames = s.length >> 1;
+    for (var i = 0; i < frames; i++) {
+      var idx = (this.w % this.capFrames) * 2;
+      this.buf[idx] = s[i * 2] / 32768;
+      this.buf[idx + 1] = s[i * 2 + 1] / 32768;
+      this.w++;
+      if (this.w - this.r > this.capFrames - 1024) this.r = this.w - (this.capFrames - 1024);
+    }
+  }
+  process (inputs, outputs) {
+    var out = outputs[0];
+    var ch0 = out[0];
+    var ch1 = out.length > 1 ? out[1] : null;
+    var ratio = this.srcRate / this.dstRate;
+    var n = ch0.length;
+    var keep = this.srcRate / 10;
+    for (var i = 0; i < n; i++) {
+      if (this.w - this.r < 2) {
+        this.r = this.w;
+        ch0[i] = 0;
+        if (ch1) ch1[i] = 0;
+        continue;
+      }
+      if (this.w - this.r > keep) this.r = this.w - keep;
+      var f0 = Math.floor(this.r);
+      var frac = this.r - f0;
+      var a = (f0 % this.capFrames) * 2;
+      var b = ((f0 + 1) % this.capFrames) * 2;
+      ch0[i] = this.buf[a] * (1 - frac) + this.buf[b] * frac;
+      if (ch1) ch1[i] = this.buf[a + 1] * (1 - frac) + this.buf[b + 1] * frac;
+      this.r += ratio;
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-player', PcmPlayer);`;
+
+var ctx = null, pcmNode = null, pcmGain = null, pcmReader = null, pcmActive = false;
+
+function teardownPcm () {
+  pcmActive = false;
+  if (pcmReader) { try { pcmReader.cancel(); } catch (e) {} pcmReader = null; }
+  var c = ctx;
+  ctx = null; pcmNode = null; pcmGain = null;
+  if (c) { try { c.close(); } catch (e) {} }
+}
+
+function stopPcm () {
+  pcmActive = false;
+  if (pcmReader) { try { pcmReader.cancel(); } catch (e) {} pcmReader = null; }
+  if (pcmGain && ctx) {
+    try { pcmGain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.15); } catch (e) {}
+  }
+  var c = ctx;
+  ctx = null; pcmNode = null; pcmGain = null;
+  if (c) setTimeout(function () { try { c.close(); } catch (e) {} }, 200);
+}
+
+function startPcm (done) {
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (! AC || ! window.AudioWorklet) { done(false); return; }
+  try {
+    try { ctx = new AC({ sampleRate: srcRate }); }
+    catch (e) { ctx = new AC(); }
+    if (ctx.state === 'suspended') ctx.resume();
+    var blob = new Blob([workletSrc], { type: 'application/javascript' });
+    var url = URL.createObjectURL(blob);
+    ctx.audioWorklet.addModule(url).then(function () {
+      pcmNode = new AudioWorkletNode(ctx, 'pcm-player');
+      pcmGain = ctx.createGain();
+      pcmGain.gain.value = 0;
+      pcmNode.connect(pcmGain);
+      pcmGain.connect(ctx.destination);
+      pcmNode.port.postMessage({ type: 'rate', srcRate: srcRate, dstRate: ctx.sampleRate });
+      fetch('/stream.pcm', { cache: 'no-store' }).then(function (resp) {
+        if (! resp.ok || ! resp.body || ! resp.body.getReader) {
+          teardownPcm();
+          done(false);
+          return;
+        }
+        pcmReader = resp.body.getReader();
+        pcmActive = true;
+        mode = 'pcm';
+        pumpPcm();
+        pcmGain.gain.linearRampToValueAtTime(1, ctx.currentTime + 0.3);
+        done(true);
+      }).catch(function () { teardownPcm(); done(false); });
+    }).catch(function () { teardownPcm(); done(false); });
+  } catch (e) { teardownPcm(); done(false); }
+}
+
+function pumpPcm () {
+  if (! pcmActive || ! pcmReader) return;
+  pcmReader.read().then(function (r) {
+    if (! pcmActive) return;
+    if (r.done) { fallbackToMp3(); return; }
+    if (r.value && r.value.byteLength > 0) {
+      var v = r.value;
+      var buf = v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
+      if (pcmNode) pcmNode.port.postMessage({ type: 'data', buf: buf }, [buf]);
+    }
+    pumpPcm();
+  }).catch(function () { if (pcmActive) fallbackToMp3(); });
+}
+
+// The PCM stream broke mid-play: fall back to MP3 once, then stay there.
+function fallbackToMp3 () {
+  if (! playing || triedPcm) return;
+  triedPcm = true;
+  stopPcm();
+  mode = 'mp3';
+  startMp3();
+  setStatus('Streaming');
+}
+
+//--- MP3 fallback: the v3 path, unchanged ------------------------------
+function startMp3 () {
+  mode = 'mp3';
+  player.src = '/stream.mp3';
+  player.volume = 0;
+  var p = player.play();
+  if (p && p.catch) p.catch(function () {
+    setStatus('Tap Play again - the browser blocked audio');
+  });
+  fadeTo(1, 300);
+}
+
+function stopMp3 () {
+  fadeTo(0, 150);
+  setTimeout(function () {
+    player.pause();
+    player.removeAttribute('src');
+    player.load();
+  }, 200);
+}
+
+function stopAllAudio () { stopPcm(); stopMp3(); }
+
 btn.onclick = function () {
   if (!playing) {
-    // Start the audio element inside the tap (iOS needs the gesture),
-    // then tell the plugin to start the stream.
-    player.src = '/stream.mp3';
-    player.volume = 0;
-    var p = player.play();
-    if (p && p.catch) p.catch(function () {
-      setStatus('Tap Play again - the browser blocked audio');
-    });
-    fadeTo(1, 300);
+    // Start audio inside the tap (iOS needs the gesture), then tell
+    // the plugin to start the stream. Try PCM first; MP3 if it fails.
     setPlaying(true);
-    setStatus('Streaming');
-    cmd('/play');
+    setStatus('Starting...');
+    triedPcm = false;
+    startPcm(function (ok) {
+      if (! playing) { stopPcm(); return; }
+      if (ok) {
+        setStatus('Streaming');
+      } else {
+        triedPcm = true;
+        startMp3();
+        setStatus('Streaming');
+      }
+      cmd('/play');
+    });
   } else {
     cmd('/stop');
-    fadeTo(0, 150);
-    setTimeout(function () {
-      player.pause();
-      player.removeAttribute('src');
-      player.load();
-    }, 200);
+    stopAllAudio();
     setPlaying(false);
     setStatus('Stopped');
   }
@@ -461,7 +628,8 @@ function poll () {
     .then(function (r) { return r.json(); })
     .then(function (m) {
       if (m.playing !== playing) setPlaying(m.playing);
-      streamEl.textContent = 'MP3 ' + (m.encoderRate || 44100) + ' Hz stereo';
+      if (m.encoderRate) srcRate = m.encoderRate;
+      streamEl.textContent = (mode === 'pcm' ? 'PCM ' : 'MP3 ') + (m.encoderRate || 44100) + ' Hz stereo';
       setStatus(m.playing ? 'Streaming' : 'Stopped');
     })
     .catch(function () { setStatus('No connection to the plugin'); });
@@ -482,7 +650,7 @@ public:
     ~PhonePlayProcessor() override;
 
     //--- AudioProcessor -------------------------------------------------------
-    const juce::String getName() const override { return "PhonePlay v3"; }
+    const juce::String getName() const override { return "PhonePlay v4"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -587,7 +755,7 @@ public:
     // Status for the phone page (/status) and the editor.
     juce::String statusJson() const
     {
-        juce::String s = "{\"version\":\"v3\",\"playing\":";
+        juce::String s = "{\"version\":\"v4\",\"playing\":";
         s += isPlaying() ? "true" : "false";
         s += ",\"clients\":" + juce::String (clientCount.load());
         s += ",\"serverPort\":" + juce::String (serverPort.load());
@@ -605,6 +773,11 @@ public:
         juce::ScopedLock lock (ipLock);
         localIP = fresh;
     }
+
+    // The harness names ClientConnection directly for the queue-cap
+    // proof (it pushes chunks without starting the connection
+    // thread); the type is public, the members stay as they are.
+    struct ClientConnection;
 
 private:
     static constexpr int kFifoCapacitySamples = 768000; // 2 s stereo int16 at 192 kHz
@@ -726,9 +899,9 @@ private:
     }
 
     void broadcastMp3 (const uint8_t* data, int numBytes);
+    void broadcastPcm (const int16_t* data, int numSamples);
 
     //--- Server ---------------------------------------------------------------
-    struct ClientConnection;
     struct ServerThread;
     struct MdnsThread;
     std::unique_ptr<ServerThread> server;
@@ -740,11 +913,12 @@ private:
 };
 
 //==============================================================================
-// One phone connection. Serves the phone page (/), the MP3 stream
-// (/stream.mp3), the play/stop commands (/play, /stop) and the status
-// (/status) over plain HTTP. No WebSocket anywhere: the stream is a
-// normal progressive MP3 download that the phone plays with an
-// <audio> element.
+// One phone connection. Serves the phone page (/), the PCM stream
+// (/stream.pcm) and the MP3 fallback stream (/stream.mp3), the
+// play/stop commands (/play, /stop) and the status (/status) over
+// plain HTTP. No WebSocket anywhere: both streams are normal
+// progressive downloads — PCM into the page's AudioWorklet, MP3
+// into a plain <audio> element.
 //
 // The stream thread can block inside send() when a phone stops
 // reading, so socket writes deliberately take no lock: closeSocket()
@@ -765,7 +939,17 @@ struct PhonePlayProcessor::ClientConnection : juce::Thread
             closeSocket();
             return;
         }
-        if (path == "/stream.mp3")
+        if (path == "/stream.pcm")
+        {
+            if (! sendPcmStreamHeaders()) { closeSocket(); return; }
+            setSendTimeout();
+            isStream = true;
+            isPcmStream = true;
+            owner.clientCount.fetch_add (1);
+            runPcmStreamLoop();
+            owner.clientCount.fetch_sub (1);
+        }
+        else if (path == "/stream.mp3")
         {
             if (! sendStreamHeaders()) { closeSocket(); return; }
             setSendTimeout();
@@ -799,7 +983,30 @@ struct PhonePlayProcessor::ClientConnection : juce::Thread
         closeSocket();
     }
 
-    bool isStreamConnection() const { return isStream; }
+    bool isStreamConnection() const { return isStream && ! isPcmStream; }
+    bool isPcmStreamConnection() const { return isPcmStream; }
+
+    // Read-only queue state, for the test harness (cap proof).
+    int getMp3QueueBytes()
+    {
+        juce::ScopedLock lock (queueLock);
+        return queueBytes;
+    }
+    int getPcmQueueBytes()
+    {
+        juce::ScopedLock lock (queueLock);
+        return pcmQueueBytes;
+    }
+    std::shared_ptr<std::vector<uint8_t>> peekMp3QueueFront()
+    {
+        juce::ScopedLock lock (queueLock);
+        return mp3Queue.empty() ? nullptr : mp3Queue.front();
+    }
+    std::shared_ptr<std::vector<uint8_t>> peekPcmQueueFront()
+    {
+        juce::ScopedLock lock (queueLock);
+        return pcmQueue.empty() ? nullptr : pcmQueue.front();
+    }
 
     // Called from the server thread: queue one encoded MP3 chunk for
     // this phone. If the phone falls far behind, the oldest chunks are
@@ -818,6 +1025,22 @@ struct PhonePlayProcessor::ClientConnection : juce::Thread
         queueEvent.signal();
     }
 
+    // Same drop-oldest rule for the PCM queue: if the phone falls
+    // behind, the oldest PCM chunks are dropped so the queue stays
+    // near live instead of lagging further and further behind.
+    void pushPcmChunk (const std::shared_ptr<std::vector<uint8_t>>& chunk)
+    {
+        juce::ScopedLock lock (queueLock);
+        pcmQueue.push_back (chunk);
+        pcmQueueBytes += (int) chunk->size();
+        while (pcmQueueBytes > kMaxPcmQueueBytes && pcmQueue.size() > 1)
+        {
+            pcmQueueBytes -= (int) pcmQueue.front()->size();
+            pcmQueue.pop_front();
+        }
+        pcmQueueEvent.signal();
+    }
+
     void closeSocket()
     {
         if (socket != nullptr)
@@ -825,15 +1048,20 @@ struct PhonePlayProcessor::ClientConnection : juce::Thread
     }
 
 private:
-    static constexpr int kMaxStreamQueueBytes = 256 * 1024; // ~16 s at 128 kbps
+    static constexpr int kMaxStreamQueueBytes = 32 * 1024; // ~2 s at 128 kbps
+    static constexpr int kMaxPcmQueueBytes = 128 * 1024;   // ~0.7 s of stereo PCM
 
     PhonePlayProcessor& owner;
     std::unique_ptr<juce::StreamingSocket> socket;
     bool isStream = false;
+    bool isPcmStream = false;
     std::deque<std::shared_ptr<std::vector<uint8_t>>> mp3Queue;
+    std::deque<std::shared_ptr<std::vector<uint8_t>>> pcmQueue;
     juce::CriticalSection queueLock;
     juce::WaitableEvent queueEvent;
+    juce::WaitableEvent pcmQueueEvent;
     int queueBytes = 0;
+    int pcmQueueBytes = 0;
 
     // Reads the HTTP request (up to the blank line) and pulls the path
     // out of the request line. Returns false on timeout, close or
@@ -866,6 +1094,14 @@ private:
     bool sendStreamHeaders()
     {
         juce::String header = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n"
+            "Cache-Control: no-cache, no-store\r\nConnection: keep-alive\r\n\r\n";
+        return writeAll (header.toRawUTF8(), (int) header.getNumBytesAsUTF8());
+    }
+
+    bool sendPcmStreamHeaders()
+    {
+        juce::String header = "HTTP/1.1 200 OK\r\nContent-Type: audio/L16; rate="
+            + juce::String (owner.getEncoderRate()) + "; channels=2\r\n"
             "Cache-Control: no-cache, no-store\r\nConnection: keep-alive\r\n\r\n";
         return writeAll (header.toRawUTF8(), (int) header.getNumBytesAsUTF8());
     }
@@ -910,18 +1146,22 @@ private:
     #endif
     }
 
-    void runStreamLoop()
+    // Sends one queue's chunks until the thread is told to stop (or a
+    // send fails). Shared by the MP3 and PCM streams: both queues are
+    // the same shape, only the cap differs.
+    void runQueueLoop (std::deque<std::shared_ptr<std::vector<uint8_t>>>& queue,
+                       int& queueBytesIn, juce::WaitableEvent& event)
     {
         while (! threadShouldExit())
         {
             std::shared_ptr<std::vector<uint8_t>> chunk;
             {
                 juce::ScopedLock lock (queueLock);
-                if (! mp3Queue.empty())
+                if (! queue.empty())
                 {
-                    chunk = mp3Queue.front();
-                    mp3Queue.pop_front();
-                    queueBytes -= (int) chunk->size();
+                    chunk = queue.front();
+                    queue.pop_front();
+                    queueBytesIn -= (int) chunk->size();
                 }
             }
             if (chunk != nullptr)
@@ -929,8 +1169,18 @@ private:
                 if (! writeAll (chunk->data(), (int) chunk->size())) return;
                 continue;
             }
-            queueEvent.wait (100);
+            event.wait (100);
         }
+    }
+
+    void runStreamLoop()
+    {
+        runQueueLoop (mp3Queue, queueBytes, queueEvent);
+    }
+
+    void runPcmStreamLoop()
+    {
+        runQueueLoop (pcmQueue, pcmQueueBytes, pcmQueueEvent);
     }
 };
 
@@ -1059,9 +1309,11 @@ private:
         if (encoder != nullptr
             && (! owner.isPlaying() || owner.getEncoderRate() != encoderRateCreated))
             closeEncoder();
-        if (encoder == nullptr) return;
+        if (! owner.isPlaying()) return;
 
-        int chunkSamples = shine_samples_per_pass (encoder) * 2;
+        // The PCM chunk size is fixed (1152 frames, MPEG-I), so the
+        // PCM stream flows even if the MP3 encoder failed to create.
+        int chunkSamples = PhonePlayProcessor::kMp3ChunkSamples;
         while (owner.fifo.getNumReady() >= chunkSamples)
         {
             int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
@@ -1072,10 +1324,14 @@ private:
             for (int i = 0; i < size2; ++i) chunk[size1 + i] = owner.fifoBuffer[(size_t) (start2 + i)];
             owner.fifo.finishedRead (total);
             if (total < chunkSamples) break; // partial: wait for the rest
-            int written = 0;
-            unsigned char* out = shine_encode_buffer_interleaved (encoder, chunk, &written);
-            if (out != nullptr && written > 0)
-                owner.broadcastMp3 (out, written);
+            owner.broadcastPcm (chunk, chunkSamples);
+            if (encoder != nullptr)
+            {
+                int written = 0;
+                unsigned char* out = shine_encode_buffer_interleaved (encoder, chunk, &written);
+                if (out != nullptr && written > 0)
+                    owner.broadcastMp3 (out, written);
+            }
         }
     }
 };
@@ -1257,6 +1513,24 @@ void PhonePlayProcessor::broadcastMp3 (const uint8_t* data, int numBytes)
             conn->pushMp3Chunk (chunk);
 }
 
+// The PCM chunk is built lazily: no PCM client, no copy (the encoder
+// thread calls this about 40 times a second while playing).
+void PhonePlayProcessor::broadcastPcm (const int16_t* data, int numSamples)
+{
+    if (server == nullptr) return;
+    std::shared_ptr<std::vector<uint8_t>> chunk;
+    for (auto& conn : server->snapshotConnections())
+    {
+        if (! conn->isPcmStreamConnection() || ! conn->isThreadRunning()) continue;
+        if (chunk == nullptr)
+        {
+            const uint8_t* bytes = reinterpret_cast<const uint8_t*> (data);
+            chunk = std::make_shared<std::vector<uint8_t>> (bytes, bytes + numSamples * 2);
+        }
+        conn->pushPcmChunk (chunk);
+    }
+}
+
 //==============================================================================
 class PhonePlayEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
@@ -1269,7 +1543,7 @@ public:
         // Big version label, so nobody has to guess which build is
         // loaded (v1 and v2 looked identical; v2's only tell was a
         // faded click on the phone).
-        versionLabel.setText ("PhonePlay v3", juce::dontSendNotification);
+        versionLabel.setText ("PhonePlay v4", juce::dontSendNotification);
         versionLabel.setJustificationType (juce::Justification::centred);
         versionLabel.setFont (juce::Font (26.0f, juce::Font::bold));
         addAndMakeVisible (versionLabel);
@@ -1297,7 +1571,7 @@ public:
         addAndMakeVisible (mdnsLabel);
 
         // Status display: server state (port, phones connected)
-        // and stream state (MP3 on/off).
+        // and stream state (stream on/off).
         statusLabel.setJustificationType (juce::Justification::centred);
         statusLabel.setFont (juce::Font (14.0f));
         statusLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
@@ -1369,7 +1643,7 @@ private:
         status += (clients > 0)
             ? " - " + juce::String (clients) + (clients == 1 ? " phone" : " phones")
             : " - no phone";
-        status += playing ? " - MP3 stream on" : " - MP3 stream off";
+        status += playing ? " - stream on" : " - stream off";
         statusLabel.setText (status, juce::dontSendNotification);
         noteLabel.setText ("Same Wi-Fi only", juce::dontSendNotification);
     }
